@@ -1,14 +1,26 @@
 import os
 import sys
+from datetime import timedelta
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
 from decouple import config
 import dj_database_url
-from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+def _safe_bool(val):
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    return s in ('true', '1', 't', 'yes', 'y')
+
 SECRET_KEY = config('SECRET_KEY', default='django-insecure-canteen-app-production-secret-key-change-me')
-DEBUG = config('DEBUG', default=True, cast=bool)
+DEBUG = config('DEBUG', default=True, cast=_safe_bool)
+
+_cmd_line = ' '.join(sys.argv).lower()
+_is_dev_cmd = any(cmd in _cmd_line for cmd in ['runserver', 'test', 'uvicorn', 'daphne'])
+_is_render = (os.environ.get('RENDER') == 'true') or bool(os.environ.get('RENDER_INSTANCE_ID'))
+IS_LOCAL_DEV = _is_dev_cmd or not _is_render
 
 if not DEBUG and SECRET_KEY == 'django-insecure-canteen-app-production-secret-key-change-me':
     raise ImproperlyConfigured(
@@ -30,13 +42,17 @@ for default_host in ['localhost', '127.0.0.1', '0.0.0.0', 'testserver']:
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 INSTALLED_APPS = [
+    'daphne',
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'channels',
     'rest_framework',
+    'rest_framework_simplejwt',
+    'rest_framework_simplejwt.token_blacklist',
     'corsheaders',
     'api',
 ]
@@ -65,10 +81,10 @@ for origin in ['https://vcafe.netlify.app', 'https://canteen-app-l261.onrender.c
     if origin not in CORS_ALLOWED_ORIGINS:
         CORS_ALLOWED_ORIGINS.append(origin)
 
-# Regex to allow all Netlify and Render preview/production subdomains
+# Regex to allow official Netlify preview/production deploys for vcafe and Render subdomains
 CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https:\/\/.*\.netlify\.app$",
-    r"^https:\/\/.*\.onrender\.com$",
+    r"^https:\/\/([a-zA-Z0-9-]+--)?vcafe\.netlify\.app$",
+    r"^https:\/\/canteen-app-[a-zA-Z0-9-]+\.onrender\.com$",
 ]
 
 CORS_ALLOW_CREDENTIALS = True
@@ -91,16 +107,28 @@ csrf_origins_env = config(
     default='https://vcafe.netlify.app,https://canteen-app-l261.onrender.com,http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173'
 )
 CSRF_TRUSTED_ORIGINS = [o.strip() for o in csrf_origins_env.split(',') if o.strip()]
-for wildcard_trusted in ['https://vcafe.netlify.app', 'https://canteen-app-l261.onrender.com', 'https://*.netlify.app', 'https://*.onrender.com']:
+for wildcard_trusted in ['https://vcafe.netlify.app', 'https://canteen-app-l261.onrender.com']:
     if wildcard_trusted not in CSRF_TRUSTED_ORIGINS:
         CSRF_TRUSTED_ORIGINS.append(wildcard_trusted)
+
+# Per-deploy-preview CSRF origins — set this in Netlify preview env vars, e.g.:
+#   CSRF_TRUSTED_ORIGINS_EXTRA=https://deploy-preview-123--vcafe.netlify.app
+# Never set this in production. Never add "*.netlify.app" here.
+_extra = config('CSRF_TRUSTED_ORIGINS_EXTRA', default='')
+for _origin in _extra.split(','):
+    _o = _origin.strip()
+    if _o and _o not in CSRF_TRUSTED_ORIGINS:
+        CSRF_TRUSTED_ORIGINS.append(_o)
 
 # Cookie & Session settings for cross-site requests (Netlify <-> Render)
 # When deployed across domains (e.g. netlify.app -> onrender.com) over HTTPS,
 # SameSite must be 'None' and Secure must be True.
 # In local development over HTTP, cookies cannot be Secure=True with SameSite=None,
 # otherwise browsers reject them.
-IS_LOCAL_DEV = ('runserver' in sys.argv) or ('test' in sys.argv)
+_cmd_line = ' '.join(sys.argv).lower()
+_is_dev_cmd = any(cmd in _cmd_line for cmd in ['runserver', 'test', 'uvicorn', 'daphne'])
+_is_render = (os.environ.get('RENDER') == 'true') or bool(os.environ.get('RENDER_INSTANCE_ID'))
+IS_LOCAL_DEV = _is_dev_cmd or not _is_render
 
 IS_PRODUCTION = (config('ENVIRONMENT', default='development').lower() == 'production' or not DEBUG) and not IS_LOCAL_DEV
 
@@ -141,21 +169,32 @@ TEMPLATES = [
     },
 ]
 
-# Database configuration (supports Render PostgreSQL via DATABASE_URL or SQLite default)
-database_url = config('DATABASE_URL', default=None)
-if database_url:
+# PostgreSQL is used in every environment. DATABASE_URL takes precedence for
+# Render; local development defaults to the LAN PostgreSQL instance.
+DATABASE_URL = config('DATABASE_URL', default='').strip()
+DB_CONN_MAX_AGE = config('DB_CONN_MAX_AGE', default=600, cast=int)
+
+if DATABASE_URL:
     DATABASES = {
-        'default': dj_database_url.config(
-            default=database_url,
-            conn_max_age=600,
-            conn_health_checks=True,
+        'default': dj_database_url.parse(
+            DATABASE_URL,
+            conn_max_age=DB_CONN_MAX_AGE,
+            ssl_require=config('DB_SSLMODE', default='prefer').strip().lower() == 'require',
         )
     }
 else:
     DATABASES = {
         'default': {
-            'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': BASE_DIR / 'db.sqlite3',
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': config('DB_NAME', default='Cafeteria'),
+            'USER': config('DB_USER', default='postgres'),
+            'PASSWORD': config('DB_PASSWORD', default='root'),
+            'HOST': config('DB_HOST', default='122.187.65.117'),
+            'PORT': config('DB_PORT', default='5432'),
+            'CONN_MAX_AGE': DB_CONN_MAX_AGE,
+            'OPTIONS': {
+                'connect_timeout': config('DB_CONNECT_TIMEOUT', default=10, cast=int),
+            },
         }
     }
 
@@ -181,7 +220,7 @@ AUTH_PASSWORD_VALIDATORS = [
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.SessionAuthentication',
+        'rest_framework_simplejwt.authentication.JWTAuthentication',
     ],
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
@@ -191,10 +230,26 @@ REST_FRAMEWORK = {
         'rest_framework.throttling.UserRateThrottle',
     ],
     'DEFAULT_THROTTLE_RATES': {
-        'anon': '120/minute',
-        'user': '300/minute',
-        'auth_attempt': '10/minute',
+        'anon': '120/min',
+        'user': '300/min',
+        'auth_attempt': '10/min',
     },
+}
+
+SIMPLE_JWT = {
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=60),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
+    'ROTATE_REFRESH_TOKENS': True,
+    'BLACKLIST_AFTER_ROTATION': True,
+    'UPDATE_LAST_LOGIN': True,
+    'ALGORITHM': 'HS256',
+    'SIGNING_KEY': SECRET_KEY,
+    'AUTH_HEADER_TYPES': ('Bearer',),
+    'AUTH_HEADER_NAME': 'HTTP_AUTHORIZATION',
+    'USER_ID_FIELD': 'id',
+    'USER_ID_CLAIM': 'user_id',
+    'AUTH_TOKEN_CLASSES': ('rest_framework_simplejwt.tokens.AccessToken',),
+    'TOKEN_TYPE_CLAIM': 'token_type',
 }
 
 LANGUAGE_CODE = 'en-us'
@@ -221,3 +276,37 @@ MEDIA_URL = '/media/'
 MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# Email settings
+EMAIL_BACKEND = config(
+    'EMAIL_BACKEND',
+    default='django.core.mail.backends.console.EmailBackend' if DEBUG else 'django.core.mail.backends.smtp.EmailBackend'
+)
+EMAIL_HOST = config('EMAIL_HOST', default='smtp.gmail.com')
+EMAIL_PORT = config('EMAIL_PORT', default=587, cast=int)
+EMAIL_USE_TLS = config('EMAIL_USE_TLS', default=True, cast=bool)
+EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
+EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
+DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default='VDart Cafe <noreply@vdart.com>')
+FRONTEND_URL = config('FRONTEND_URL', default='https://vcafe.netlify.app')
+
+# ASGI & Channels settings for real-time WebSocket communication
+ASGI_APPLICATION = 'canteen_backend.asgi.application'
+
+REDIS_URL = config('REDIS_URL', default=config('CHANNEL_LAYER_REDIS_URL', default=''))
+if REDIS_URL:
+    CHANNEL_LAYERS = {
+        'default': {
+            'BACKEND': 'channels_redis.core.RedisChannelLayer',
+            'CONFIG': {
+                'hosts': [REDIS_URL],
+            },
+        },
+    }
+else:
+    CHANNEL_LAYERS = {
+        'default': {
+            'BACKEND': 'channels.layers.InMemoryChannelLayer',
+        },
+    }
+

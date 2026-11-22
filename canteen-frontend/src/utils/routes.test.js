@@ -3,10 +3,13 @@ import { getDefaultRoute } from './routes';
 
 describe('getDefaultRoute', () => {
   it.each([
-    ['admin', '/admin/dashboard'],
+    ['super_admin', '/admin/dashboard'],
+    ['admin', '/admin/tokens'],
+    ['finance', '/finance/dashboard'],
     ['staff_admin', '/staff-admin/dashboard'],
     ['staff', '/staff/orders'],
     ['employee', '/employee/menu'],
+    ['intern', '/employee/menu'],
     ['guest', '/guest/menu'],
     ['unknown_role', '/login'],
     [null, '/login'],

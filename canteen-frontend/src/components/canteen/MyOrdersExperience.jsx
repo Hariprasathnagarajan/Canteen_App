@@ -1,16 +1,27 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { Package, Clock, RefreshCw, CheckCircle2 } from 'lucide-react';
 import { toast } from 'react-toastify';
-import OrderCard from './OrderCard';
+import OrderCard, { normalizeOrderStatus } from './OrderCard';
 import EmptyState from './EmptyState';
 import { useAuth } from '../../context/AuthContext';
 import { subscribeToOrderUpdates } from '../../utils/orderSync';
+
+const IN_PROGRESS_STATUSES = ['pending', 'preparing', 'ready'];
+
+const matchesStatus = (order, tab) => {
+  const status = normalizeOrderStatus(order.status);
+  if (tab === 'in_progress' || tab === 'pending') return IN_PROGRESS_STATUSES.includes(status);
+  if (tab === 'completed' || tab === 'approved') return status === 'completed';
+  if (tab === 'cancelled') return status === 'declined' || status === 'cancelled';
+  return true;
+};
 
 export default function MyOrdersExperience({ api }) {
   const [orders, setOrders] = useState({ today_orders: [], past_orders: [] });
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
-  const [activeTab, setActiveTab] = useState('today'); // 'today' | 'past'
+  const [activeTab, setActiveTab] = useState('in_progress');
+  const [range, setRange] = useState('today'); // 'today' | 'all'
   const { user, updateUser } = useAuth();
 
   const fetchOrders = useCallback(async (isSilent = false) => {
@@ -19,7 +30,13 @@ export default function MyOrdersExperience({ api }) {
       const res = await api.getOrders();
       setOrders(res.data);
       if (res.data?.tokens_balance !== undefined && updateUser) {
-        updateUser((prev) => ({ ...prev, tokens: res.data.tokens_balance }));
+        const balance = res.data.tokens_balance;
+        updateUser((prev) => ({
+          ...prev,
+          tokens: balance,
+          monthly_tokens: balance,
+          tokens_remaining: balance,
+        }));
       }
     } catch (err) {
       if (!isSilent) {
@@ -39,12 +56,26 @@ export default function MyOrdersExperience({ api }) {
   // Real-time synchronization via WebSocket / BroadcastChannel
   useEffect(() => {
     const unsubscribe = subscribeToOrderUpdates((event) => {
-      if (event?.action === 'order_accepted') {
-        toast.success(`🎉 Order #${event.data?.orderId || ''} accepted!`, { icon: '🍽️' });
-        fetchOrders(true);
-      } else if (event?.action === 'order_created' || event?.action === 'order_declined' || event?.action === 'status_changed') {
-        fetchOrders(true);
+      const action = event?.action || '';
+      const isOrderEvent = event?.type === 'order_update' || event?.type === 'order_updated'
+        || action.startsWith('order_') || action === 'status_changed';
+      if (!isOrderEvent) return;
+
+      const orderRef = event.order_number || event.data?.orderId || event.order_id || '';
+      const messages = {
+        order_accepted: { type: 'success', text: `🎉 Order #${orderRef} accepted!`, icon: '🍽️' },
+        order_approved: { type: 'success', text: `🎉 Order #${orderRef} accepted!`, icon: '🍽️' },
+        order_preparing: { type: 'info', text: `👨‍🍳 Order #${orderRef} is being prepared.`, icon: '🔥' },
+        order_ready: { type: 'info', text: `🔔 Order #${orderRef} is ready for pickup.`, icon: '🍽️' },
+        order_completed: { type: 'info', text: `✅ Order #${orderRef} is completed!`, icon: '✨' },
+        order_declined: { type: 'error', text: `❌ Order #${orderRef} was declined. Tokens refunded.`, icon: '↩️' },
+        order_cancelled: { type: 'error', text: `↩️ Order #${orderRef} was cancelled. Tokens refunded.`, icon: '↩️' },
+      };
+      const message = messages[action];
+      if (message) {
+        toast[message.type](message.text, { icon: message.icon });
       }
+      fetchOrders(true);
     });
 
     return unsubscribe;
@@ -61,7 +92,53 @@ export default function MyOrdersExperience({ api }) {
 
   const today = orders?.today_orders || [];
   const past = orders?.past_orders || [];
-  const activeOrdersCount = today.filter((o) => o.status === 'pending' || o.status === 'approved').length;
+  const activeOrdersCount = today.filter((o) => matchesStatus(o, 'in_progress')).length;
+
+  const allOrders = useMemo(() => {
+    const seen = new Set();
+    return [...today, ...past].filter((order) => {
+      if (seen.has(order.id)) return false;
+      seen.add(order.id);
+      return true;
+    });
+  }, [today, past]);
+
+  const scopedOrders = range === 'today' ? today : allOrders;
+
+  const statusTabs = [
+    { key: 'in_progress', label: 'Pending', count: scopedOrders.filter((o) => matchesStatus(o, 'in_progress')).length, tone: 'amber' },
+    { key: 'completed', label: 'Completed', count: scopedOrders.filter((o) => matchesStatus(o, 'completed')).length, tone: 'emerald' },
+    { key: 'cancelled', label: 'Cancelled', count: scopedOrders.filter((o) => matchesStatus(o, 'cancelled')).length, tone: 'rose' },
+    { key: 'all', label: 'All', count: scopedOrders.length, tone: 'slate' },
+  ];
+
+  const filteredOrders = useMemo(
+    () => scopedOrders.filter((order) => matchesStatus(order, activeTab)),
+    [scopedOrders, activeTab]
+  );
+
+  const handleOrderCancelled = (result) => {
+    if (result?.current_balance !== undefined && updateUser) {
+      updateUser((prev) => ({
+        ...prev,
+        tokens: result.current_balance,
+        monthly_tokens: result.current_balance,
+        tokens_remaining: result.current_balance,
+      }));
+    }
+    fetchOrders(false);
+  };
+
+  const handleActionError = () => {
+    fetchOrders(false);
+  };
+
+  const emptyCopy = {
+    in_progress: { title: 'No pending orders', hint: 'Pending orders will appear here while your order is being reviewed.' },
+    completed: { title: 'No completed orders', hint: 'Completed and fulfilled orders will be kept here for your records.' },
+    cancelled: { title: 'No cancelled orders', hint: 'Declined or cancelled orders will appear here.' },
+    all: { title: 'No orders yet', hint: 'Order from the menu to get started.' },
+  }[activeTab] || { title: 'No orders found', hint: 'No orders matching current filter.' };
 
   if (loading) {
     return (
@@ -108,76 +185,72 @@ export default function MyOrdersExperience({ api }) {
         </button>
       </div>
 
-      {/* Tabs: Today vs History */}
-      <div className="flex gap-1 rounded-xl border border-slate-200/80 bg-white p-1 shadow-2xs w-fit">
-        <button
-          onClick={() => setActiveTab('today')}
-          className={`btn-tactile flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
-            activeTab === 'today' ? 'bg-cobalt-600 text-white' : 'text-ink-mute hover:text-ink'
-          }`}
-        >
-          <span>Today</span>
-          <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-tokens ${
-            activeTab === 'today' ? 'bg-cobalt-700 text-white' : 'bg-slate-100 text-slate-600'
-          }`}>
-            {today.length}
-          </span>
-        </button>
+      {/* Range toggle: Today vs All Time */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex gap-1 rounded-xl border border-slate-200/80 bg-white p-1 shadow-2xs w-fit">
+          {[
+            { key: 'today', label: 'Today' },
+            { key: 'all', label: 'All time' },
+          ].map((option) => (
+            <button
+              key={option.key}
+              onClick={() => setRange(option.key)}
+              className={`btn-tactile rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
+                range === option.key ? 'bg-slate-900 text-white' : 'text-ink-mute hover:text-ink'
+              }`}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <span className="text-[11px] font-bold text-ink-mute">
+          {filteredOrders.length} order{filteredOrders.length === 1 ? '' : 's'}
+        </span>
+      </div>
 
-        <button
-          onClick={() => setActiveTab('past')}
-          className={`btn-tactile flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
-            activeTab === 'past' ? 'bg-cobalt-600 text-white' : 'text-ink-mute hover:text-ink'
-          }`}
-        >
-          <span>Past History</span>
-          <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-tokens ${
-            activeTab === 'past' ? 'bg-cobalt-700 text-white' : 'bg-slate-100 text-slate-600'
-          }`}>
-            {past.length}
-          </span>
-        </button>
+      {/* Status tabs */}
+      <div className="flex gap-1 overflow-x-auto pb-0.5">
+        {statusTabs.map((tab) => {
+          const active = activeTab === tab.key;
+          const tones = {
+            amber: active ? 'bg-amber-500 text-white' : 'bg-amber-50 text-amber-800 border border-amber-200',
+            sky: active ? 'bg-sky-600 text-white' : 'bg-sky-50 text-sky-800 border border-sky-200',
+            emerald: active ? 'bg-emerald-600 text-white' : 'bg-emerald-50 text-emerald-800 border border-emerald-200',
+            rose: active ? 'bg-rose-600 text-white' : 'bg-rose-50 text-rose-800 border border-rose-200',
+            slate: active ? 'bg-slate-900 text-white' : 'bg-white text-slate-700 border border-slate-200',
+          }[tab.tone];
+
+          return (
+            <button
+              key={tab.key}
+              onClick={() => setActiveTab(tab.key)}
+              className={`btn-tactile inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${tones}`}
+            >
+              <span>{tab.label}</span>
+              <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-tokens ${active ? 'bg-white/20' : 'bg-slate-100 text-slate-600'}`}>
+                {tab.count}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       {/* Orders List */}
-      {activeTab === 'today' ? (
-        today.length > 0 ? (
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {today.map((o, i) => (
-              <OrderCard
-                key={o.id}
-                order={o}
-                index={i}
-                api={api}
-                onOrderCancelled={() => fetchOrders(false)}
-              />
-            ))}
-          </div>
-        ) : (
-          <EmptyState
-            title="No orders placed today"
-            hint="Order from today's menu to enjoy freshly cooked meals."
-          />
-        )
+      {filteredOrders.length > 0 ? (
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          {filteredOrders.map((o, i) => (
+            <OrderCard
+              key={o.id}
+              order={o}
+              index={i}
+              api={api}
+              onOrderCancelled={handleOrderCancelled}
+              onActionError={handleActionError}
+            />
+          ))}
+        </div>
       ) : (
-        past.length > 0 ? (
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {past.map((o, i) => (
-              <OrderCard
-                key={o.id}
-                order={o}
-                index={i}
-                api={api}
-                onOrderCancelled={() => fetchOrders(false)}
-              />
-            ))}
-          </div>
-        ) : (
-          <EmptyState
-            title="No past orders"
-            hint="Your completed orders will appear here."
-          />
-        )
+        <EmptyState title={emptyCopy.title} hint={emptyCopy.hint} />
       )}
     </div>
   );

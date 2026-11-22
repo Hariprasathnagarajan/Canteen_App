@@ -1,53 +1,53 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { authAPI, ensureCSRFToken } from '../utils/api';
+import { authAPI, clearAuthTokens, getAccessToken, getRefreshToken } from '../utils/api';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import 'react-toastify/dist/ReactToastify.css';
 import { getDefaultRoute } from '../utils/routes';
 import LoadingFallback from '../components/canteen/LoadingFallback';
-
-// Helper to clear auth data
-const OUR_COOKIES = ['vcafe_csrftoken', 'csrftoken', 'token', 'auth_token'];
-
-const clearAuthData = () => {
-  // Clear ONLY our own cookies — deleting every cookie on the domain would
-  // wipe sibling apps' cookies that share `localhost`.
-  const cookies = document.cookie.split(';');
-  cookies.forEach(cookie => {
-    const [name] = cookie.split('=').map(c => c.trim());
-    if (name && OUR_COOKIES.includes(name)) {
-      document.cookie = `${name}=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;`;
-      document.cookie = `${name}=; Path=/; Domain=${window.location.hostname}; Expires=Thu, 01 Jan 1970 00:00:01 GMT;`;
-      document.cookie = `${name}=; Path=/; Domain=.${window.location.hostname}; Expires=Thu, 01 Jan 1970 00:00:01 GMT;`;
-    }
-  });
-  
-  // Clear local storage and session storage
-  localStorage.clear();
-  sessionStorage.clear();
-  
-  // Clear indexedDB if used
-  if (window.indexedDB) {
-    window.indexedDB.databases().then(databases => {
-      databases.forEach(db => {
-        if (db.name) {
-          window.indexedDB.deleteDatabase(db.name);
-        }
-      });
-    }).catch(console.error);
-  }
-  
-  // Clear any service worker caches
-  if ('caches' in window) {
-    caches.keys().then(cacheNames => {
-      cacheNames.forEach(cacheName => {
-        caches.delete(cacheName);
-      });
-    }).catch(console.error);
-  }
-};
+import { registerWsUser, subscribeToTokenUpdates } from '../utils/orderSync';
 
 const AuthContext = createContext();
+
+const DINER_ROLES = ['employee', 'intern', 'guest'];
+
+const getStoredUser = (userData) => {
+  const role = (userData.role || '').toLowerCase();
+  const isDiner = DINER_ROLES.includes(role);
+  const dinerProfile = isDiner ? (userData.diner_profile || null) : null;
+  const balance = isDiner
+    ? (dinerProfile?.monthly_tokens
+      ?? userData.tokens
+      ?? userData.monthly_tokens
+      ?? userData.tokens_remaining)
+    : null;
+
+  return {
+    id: userData.id,
+    username: userData.username,
+    email: userData.email,
+    role: userData.role,
+    user_id: dinerProfile?.badge_id || userData.user_id,
+    name: userData.name || userData.username,
+    office_id: dinerProfile?.office_id ?? userData.office_id ?? null,
+    office_name: dinerProfile?.office_name ?? userData.office_name ?? null,
+    diner_profile: dinerProfile,
+    must_change_password: Boolean(userData.must_change_password),
+    use_default_password: Boolean(userData.use_default_password),
+    shift: isDiner ? (dinerProfile?.work_shift || userData.work_shift || userData.shift || null) : null,
+    ...(isDiner ? {
+      tokens: balance ?? 0,
+      monthly_tokens: balance ?? 0,
+      tokens_remaining: balance ?? 0,
+      ...(dinerProfile ? { diner_profile: { ...dinerProfile, monthly_tokens: balance ?? 0 } } : {}),
+    } : {
+      tokens: null,
+      monthly_tokens: null,
+      tokens_remaining: null,
+      diner_profile: null,
+    }),
+  };
+};
 
 export const useAuth = () => {
   const context = useContext(AuthContext);
@@ -70,7 +70,7 @@ export const AuthProvider = ({ children }) => {
 
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
     try {
-      return !!localStorage.getItem('user');
+      return !!(localStorage.getItem('user') || getAccessToken() || getRefreshToken());
     } catch {
       return false;
     }
@@ -90,19 +90,23 @@ export const AuthProvider = ({ children }) => {
   const location = useLocation();
   const initialCheckedRef = useRef(false);
 
-  // Check if user is authenticated with backend session
+  // Check if user is authenticated with backend session / JWT
   const checkAuth = useCallback(async (isSilent = false) => {
     try {
       if (!isSilent) setLoading(true);
       setError(null);
       
-      // First ensure we have a CSRF token
-      await ensureCSRFToken().catch(() => null);
+      const token = getAccessToken() || getRefreshToken();
+      if (!token && !localStorage.getItem('user')) {
+        setUser(null);
+        setIsAuthenticated(false);
+        setLoading(false);
+        return null;
+      }
       
-      // Then check if we have a valid session
       const response = await authAPI.getProfile().catch(err => {
         if (err.response?.status === 401) {
-          clearAuthData();
+          clearAuthTokens();
         }
         throw err;
       });
@@ -113,30 +117,16 @@ export const AuthProvider = ({ children }) => {
       }
       
       // Update state with verified user data
-      setUser(userData);
+      const userToStore = getStoredUser(userData);
+      setUser(userToStore);
       setIsAuthenticated(true);
       
-      // Store minimal user data in localStorage for session persistence
-      const isTokenHolder = ['employee', 'guest'].includes(userData.role);
-      const userToStore = {
-        id: userData.id,
-        username: userData.username,
-        email: userData.email,
-        role: userData.role,
-        name: userData.name || `${userData.first_name || ''} ${userData.last_name || ''}`.trim() || userData.username,
-        shift: userData.work_shift || userData.shift,
-        ...(isTokenHolder ? {
-          tokens: userData.tokens ?? userData.monthly_tokens ?? userData.tokens_remaining ?? 0,
-          monthly_tokens: userData.tokens ?? userData.monthly_tokens ?? userData.tokens_remaining ?? 0,
-          tokens_remaining: userData.tokens ?? userData.monthly_tokens ?? userData.tokens_remaining ?? 0
-        } : {})
-      };
-      
+      // Store minimal user data in localStorage for persistence
       localStorage.setItem('user', JSON.stringify(userToStore));
-      return userData;
+      return userToStore;
     } catch (error) {
       if (error.response?.status === 401) {
-        clearAuthData();
+        clearAuthTokens();
         setUser(null);
         setIsAuthenticated(false);
       }
@@ -161,42 +151,104 @@ export const AuthProvider = ({ children }) => {
     }
   }, [checkAuth, location.pathname]);
 
+  // Real-time synchronization via WebSocket: register user and listen for live balance updates
+  useEffect(() => {
+    if (user?.id) {
+      registerWsUser(user);
+    }
+  }, [user?.id, user?.role]);
+
+  useEffect(() => {
+    if (!user?.id || !DINER_ROLES.includes((user?.role || '').toLowerCase())) return;
+    const unsubscribe = subscribeToTokenUpdates((event) => {
+      const payload = event?.data || event;
+      const targetUserId = event?.user_id ?? payload?.user_id;
+      if (targetUserId && Number(targetUserId) !== Number(user.id)) return;
+
+      const newBalance = event.monthly_tokens ?? event.tokens ?? payload?.monthly_tokens ?? payload?.tokens;
+      if (newBalance !== undefined && newBalance !== null) {
+        setUser((prev) => {
+          if (!prev) return prev;
+          const updated = {
+            ...prev,
+            tokens: newBalance,
+            monthly_tokens: newBalance,
+            tokens_remaining: newBalance,
+            diner_profile: prev.diner_profile
+              ? {
+                  ...prev.diner_profile,
+                  monthly_tokens: newBalance,
+                  daily_limit: event.daily_limit ?? payload?.daily_limit ?? prev.diner_profile.daily_limit,
+                  tokens_used_today: event.tokens_used_today ?? payload?.tokens_used_today ?? prev.diner_profile.tokens_used_today,
+                  daily_remaining: event.daily_remaining ?? payload?.daily_remaining ?? prev.diner_profile.daily_remaining,
+                  category_limits: event.category_limits ?? payload?.category_limits ?? prev.diner_profile.category_limits,
+                  category_usage: event.category_usage ?? payload?.category_usage ?? prev.diner_profile.category_usage,
+                  category_remaining: event.category_remaining ?? payload?.category_remaining ?? prev.diner_profile.category_remaining,
+                }
+              : prev.diner_profile,
+          };
+          try {
+            localStorage.setItem('user', JSON.stringify(updated));
+          } catch (e) {}
+          return updated;
+        });
+
+        const credited = Number(event.credited_tokens ?? payload?.credited_tokens ?? 0);
+        const reason = String(event.reason || payload?.reason || '');
+        if (credited > 0) {
+          if (reason.toLowerCase().includes('monthly')) {
+            toast.success(`Monthly allocation: ${newBalance} tokens in your wallet`);
+          } else {
+            toast.success(`+${credited} tokens credited! New balance: ${newBalance} tk`);
+          }
+        }
+      }
+
+      // Re-validate state from backend silently
+      checkAuth(true);
+    });
+    return unsubscribe;
+  }, [user?.id, checkAuth]);
+
+  // Periodic polling & window focus sync for diner roles
+  useEffect(() => {
+    if (!user?.id || !['employee', 'intern', 'guest'].includes(user?.role)) return;
+
+    const handleFocus = () => {
+      checkAuth(true);
+    };
+    window.addEventListener('focus', handleFocus);
+
+    const timer = setInterval(() => {
+      checkAuth(true);
+    }, 8000);
+
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      clearInterval(timer);
+    };
+  }, [user?.id, user?.role, checkAuth]);
+
   const login = async (credentials) => {
     try {
       setLoading(true);
       setError(null);
       
-      // Ensure we have a fresh CSRF token
-      await ensureCSRFToken().catch(() => null);
-      
       // Make the login request
       const loginResponse = await authAPI.login(credentials);
-      const activeUser = loginResponse?.data;
+      const activeUser = loginResponse?.data?.user || loginResponse?.data;
       
       if (!activeUser || !activeUser.id) {
         throw new Error('Login failed: Invalid user profile data received from server');
       }
       
       // Store user data in localStorage for immediate session persistence
-      const isTokenHolder = ['employee', 'guest'].includes(activeUser.role);
-      const userToStore = {
-        id: activeUser.id,
-        username: activeUser.username,
-        email: activeUser.email,
-        role: activeUser.role,
-        name: activeUser.name || `${activeUser.first_name || ''} ${activeUser.last_name || ''}`.trim() || activeUser.username,
-        shift: activeUser.work_shift || activeUser.shift,
-        ...(isTokenHolder ? {
-          tokens: activeUser.tokens ?? activeUser.monthly_tokens ?? activeUser.tokens_remaining ?? 0,
-          monthly_tokens: activeUser.tokens ?? activeUser.monthly_tokens ?? activeUser.tokens_remaining ?? 0,
-          tokens_remaining: activeUser.tokens ?? activeUser.monthly_tokens ?? activeUser.tokens_remaining ?? 0
-        } : {})
-      };
+      const userToStore = getStoredUser(activeUser);
       
       localStorage.setItem('user', JSON.stringify(userToStore));
 
       // Update state synchronously
-      setUser(activeUser);
+      setUser(userToStore);
       setIsAuthenticated(true);
       setLoading(false);
       
@@ -206,21 +258,40 @@ export const AuthProvider = ({ children }) => {
       const redirectPath = location.state?.from?.pathname || getDefaultRoute(activeUser.role);
       navigate(redirectPath, { replace: true });
       
-      return { success: true, user: activeUser };
+      return { success: true, user: userToStore };
     } catch (error) {
       console.error('Login failed:', error);
-      let errorMessage =
-        error.response?.data?.detail ||
-        error.response?.data?.message ||
-        error.response?.data?.error;
+      let errorMessage = '';
+      if (error.response?.data) {
+        const d = error.response.data;
+        if (typeof d === 'string') {
+          errorMessage = d;
+        } else if (d.detail) {
+          errorMessage = typeof d.detail === 'string' ? d.detail : String(d.detail);
+        } else if (d.error) {
+          errorMessage = typeof d.error === 'string' ? d.error : String(d.error);
+        } else if (d.message) {
+          errorMessage = typeof d.message === 'string' ? d.message : String(d.message);
+        } else if (Array.isArray(d.non_field_errors) && d.non_field_errors.length > 0) {
+          errorMessage = String(d.non_field_errors[0]);
+        } else if (Array.isArray(d.username) && d.username.length > 0) {
+          errorMessage = `Username error: ${d.username[0]}`;
+        } else if (Array.isArray(d.password) && d.password.length > 0) {
+          errorMessage = `Password error: ${d.password[0]}`;
+        }
+      }
 
       if (!errorMessage) {
-        if (error.response?.status === 404) {
+        if (error.response?.status === 400 || error.response?.status === 401) {
+          errorMessage = 'Invalid credentials: Username or password does not match.';
+        } else if (error.response?.status === 429) {
+          errorMessage = 'Too many login attempts. Please wait a moment and try again.';
+        } else if (error.response?.status === 404) {
           errorMessage = 'Canteen service is unavailable right now. Please try again in a moment.';
         } else if (error.code === 'ERR_NETWORK' || error.message?.includes('Network Error')) {
           errorMessage = 'Cannot reach the canteen server. Check your connection and try again in a moment.';
         } else {
-          errorMessage = error.message || 'Login failed. Please check your credentials.';
+          errorMessage = 'Login failed: Invalid credentials or network error.';
         }
       }
 
@@ -240,16 +311,14 @@ export const AuthProvider = ({ children }) => {
   const logout = async () => {
     try {
       setLoading(true);
-      // Attempt to notify server of logout
       try {
-        await ensureCSRFToken();
         await authAPI.logout();
       } catch (err) {
         console.warn('Logout API call failed, continuing client cleanup:', err);
       }
     } finally {
-      // Always clear auth data and state
-      clearAuthData();
+      // Always clear auth tokens and state
+      clearAuthTokens();
       setUser(null);
       setIsAuthenticated(false);
       setError(null);
@@ -263,6 +332,26 @@ export const AuthProvider = ({ children }) => {
     setUser((prev) => {
       const patch = typeof userData === 'function' ? userData(prev) : userData;
       const updated = { ...(prev || {}), ...(patch || {}) };
+      const role = (updated?.role || '').toLowerCase();
+      const isDiner = DINER_ROLES.includes(role);
+      if (!isDiner) {
+        updated.diner_profile = null;
+        updated.tokens = null;
+        updated.monthly_tokens = null;
+        updated.tokens_remaining = null;
+        updated.shift = null;
+      } else {
+        if (patch?.diner_profile) {
+          updated.diner_profile = { ...(prev?.diner_profile || {}), ...patch.diner_profile };
+        }
+        if (patch?.monthly_tokens !== undefined) {
+          updated.monthly_tokens = patch.monthly_tokens;
+          updated.tokens = patch.monthly_tokens;
+          if (updated.diner_profile) {
+            updated.diner_profile.monthly_tokens = patch.monthly_tokens;
+          }
+        }
+      }
       try {
         localStorage.setItem('user', JSON.stringify(updated));
       } catch (e) {
@@ -274,7 +363,6 @@ export const AuthProvider = ({ children }) => {
 
   const updatePassword = async (passwordData) => {
     try {
-      await ensureCSRFToken();
       const response = await authAPI.updatePassword(passwordData);
       return { success: true, data: response.data };
     } catch (err) {

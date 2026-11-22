@@ -4,7 +4,14 @@ services:
     runtime: python
     plan: free
     buildCommand: "./build.sh"
-    startCommand: "gunicorn --chdir canteen_backend canteen_backend.wsgi:application --bind 0.0.0.0:$PORT"
+    startCommand: "cd canteen_backend && daphne -b 0.0.0.0 -p $PORT --proxy-headers canteen_backend.asgi:application"
+    healthCheckPath: /
+    # DATABASE_URL and DJANGO_SUPERUSER_* use sync: false, which means Render
+    # prompts for them in the dashboard and never stores the values in git.
+    #
+    # DATABASE_URL must be reachable from Render's network. A private LAN
+    # address such as 192.168.x.x is NOT routable from Render; use a public
+    # PostgreSQL host (or Render's managed PostgreSQL) there.
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
@@ -24,3 +31,15 @@ services:
         value: "True"
       - key: CSRF_COOKIE_SECURE
         value: "True"
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_CONNECT_TIMEOUT
+        value: "10"
+      - key: DJANGO_SUPERUSER_USERNAME
+        sync: false
+      - key: DJANGO_SUPERUSER_PASSWORD
+        sync: false
+      - key: DJANGO_SUPERUSER_EMAIL
+        sync: false
+      - key: DJANGO_SUPERUSER_USER_ID
+        sync: false

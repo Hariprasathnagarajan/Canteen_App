@@ -1,90 +1,117 @@
 import { memo, useState } from 'react';
 import { motion } from 'framer-motion';
+import { toast } from 'react-toastify';
 import { Clock, CheckCircle2, XCircle, Package, Receipt, Flame } from 'lucide-react';
 import ReceiptModal from './ReceiptModal';
 import VegBadge from './VegBadge';
 
+export const normalizeOrderStatus = (status) => (status === 'approved' ? 'completed' : status);
+
+const completedMeta = {
+  label: 'Completed',
+  cls: 'bg-emerald-100 text-emerald-800 border-emerald-300 font-bold',
+  Icon: CheckCircle2,
+  dot: 'bg-emerald-600',
+};
+
 export const statusMeta = {
   pending: { 
     label: 'Pending', 
-    cls: 'bg-amber-50 text-amber-900 border-amber-200/90 font-bold', 
+    cls: 'bg-amber-100 text-amber-800 border-amber-300 font-bold', 
     Icon: Clock, 
     dot: 'bg-amber-500' 
   },
-  approved: { 
-    label: 'Accepted', 
-    cls: 'bg-emerald-50 text-emerald-900 border-emerald-200/90 font-bold', 
-    Icon: CheckCircle2, 
-    dot: 'bg-emerald-600' 
+  preparing: {
+    label: 'Preparing',
+    cls: 'bg-sky-100 text-sky-800 border-sky-300 font-bold',
+    Icon: Flame,
+    dot: 'bg-sky-500',
+  },
+  ready: {
+    label: 'Ready',
+    cls: 'bg-indigo-100 text-indigo-800 border-indigo-300 font-bold',
+    Icon: Package,
+    dot: 'bg-indigo-500',
   },
   declined: { 
     label: 'Declined', 
-    cls: 'bg-rose-50 text-rose-900 border-rose-200/90 font-bold', 
+    cls: 'bg-rose-100 text-rose-800 border-rose-300 font-bold', 
     Icon: XCircle, 
     dot: 'bg-rose-600' 
   },
-  completed: { 
-    label: 'Completed', 
-    cls: 'bg-slate-100 text-slate-800 border-slate-200 font-bold', 
-    Icon: Package, 
-    dot: 'bg-slate-600' 
-  },
+  completed: completedMeta,
+  approved: completedMeta,
   cancelled: {
     label: 'Cancelled',
-    cls: 'bg-rose-50 text-rose-800 border-rose-200 font-bold',
+    cls: 'bg-rose-100 text-rose-800 border-rose-300 font-bold',
     Icon: XCircle,
     dot: 'bg-rose-500'
   },
 };
 
-const OrderCard = memo(function OrderCard({ order, index, api, onOrderCancelled }) {
+const OrderCard = memo(function OrderCard({ order, index, api, onOrderCancelled, onActionError }) {
   const [showReceipt, setShowReceipt] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  const meta = statusMeta[order.status] || statusMeta.pending;
+  const status = normalizeOrderStatus(order.status);
+  const meta = statusMeta[status] || statusMeta.pending;
   const { Icon } = meta;
 
   const handleCancelOrder = async () => {
-    if (!window.confirm(`Are you sure you want to cancel order #${order.id}? Your ${order.total_tokens} tokens will be refunded immediately.`)) {
+    if (!window.confirm(`Are you sure you want to cancel order #${order.order_number || order.id}? Your ${order.total_tokens} tokens will be refunded immediately.`)) {
       return;
     }
     setCancelling(true);
     try {
-      if (api?.cancelOrder) {
-        await api.cancelOrder(order.id, 'Cancelled by user');
-      }
+      const response = api?.cancelOrder
+        ? await api.cancelOrder(order.id, 'Cancelled by user')
+        : null;
       if (onOrderCancelled) {
-        onOrderCancelled();
+        onOrderCancelled(response?.data);
       }
     } catch (err) {
-      console.error('Failed to cancel order:', err);
+      if (err?.response?.status === 403) {
+        toast.error('You do not have permission to cancel orders for this office.');
+      } else {
+        toast.error(err?.response?.data?.error || 'Could not cancel the order.');
+      }
+      if (onActionError) {
+        onActionError(err);
+      }
     } finally {
       setCancelling(false);
     }
   };
 
   const getStatusMessage = () => {
-    if (order.status === 'approved') {
+    if (status === 'completed') {
       return {
-        text: 'Order Accepted · Preparing',
+        text: 'Order Completed · Ready for pickup at Counter',
         cls: 'text-emerald-900 bg-emerald-50 border-emerald-200',
         Icon: CheckCircle2,
       };
     }
-    if (order.status === 'completed') {
+    if (status === 'ready') {
       return {
-        text: 'Ready for pickup at Canteen Counter',
-        cls: 'text-slate-800 bg-slate-50 border-slate-200',
+        text: 'Ready · Collect your order at the Counter',
+        cls: 'text-indigo-900 bg-indigo-50 border-indigo-200',
         Icon: Package,
       };
     }
-    if (order.status === 'declined') {
+    if (status === 'preparing') {
+      return {
+        text: 'Preparing · Your order is being readied',
+        cls: 'text-sky-900 bg-sky-50 border-sky-200',
+        Icon: Flame,
+      };
+    }
+    if (status === 'declined') {
       return {
         text: 'Declined · Tokens refunded to wallet',
         cls: 'text-rose-900 bg-rose-50 border-rose-200',
         Icon: XCircle,
       };
     }
-    if (order.status === 'cancelled') {
+    if (status === 'cancelled') {
       return {
         text: 'Cancelled · Tokens restored to wallet',
         cls: 'text-rose-800 bg-rose-50 border-rose-200',
@@ -113,7 +140,7 @@ const OrderCard = memo(function OrderCard({ order, index, api, onOrderCancelled 
           {/* Header Bar */}
           <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2 bg-slate-50/60">
             <div className="flex items-center gap-1.5">
-              <span className="font-mono-tokens text-xs font-black text-ink">#{order.id}</span>
+              <span className="font-mono-tokens text-xs font-black text-ink">#{order.order_number || order.id}</span>
               <span className="text-[11px] text-ink-mute">
                 {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
               </span>
@@ -156,7 +183,7 @@ const OrderCard = memo(function OrderCard({ order, index, api, onOrderCancelled 
             <span className="font-mono-tokens text-xs font-black text-cobalt-700">{order.total_tokens} tk</span>
           </div>
           <div className="flex items-center gap-1.5">
-            {order.status === 'pending' && (
+            {status === 'pending' && (
               <button
                 onClick={handleCancelOrder}
                 disabled={cancelling}
@@ -185,6 +212,7 @@ const OrderCard = memo(function OrderCard({ order, index, api, onOrderCancelled 
         isOpen={showReceipt}
         onClose={() => setShowReceipt(false)}
         api={api}
+        onPermissionDenied={onActionError}
       />
     </>
   );

@@ -15,17 +15,19 @@ import {
   Download,
   Calendar,
   FileSpreadsheet,
-  FileText
+  FileText,
+  Building2
 } from 'lucide-react';
-import { staffAPI, reportsAPI } from '../../utils/api';
+import { api, staffAPI, reportsAPI } from '../../utils/api';
 import { useAuth } from '../../context/AuthContext';
+import { useOffice } from '../../context/OfficeContext';
 import { toast } from 'react-toastify';
 import EmptyState from '../../components/canteen/EmptyState';
 import ReceiptModal from '../../components/canteen/ReceiptModal';
 import VegBadge from '../../components/canteen/VegBadge';
 import DateRangePicker from '../../components/canteen/DateRangePicker';
 import Modal from '../../components/Modal';
-import { statusMeta } from '../../components/canteen/OrderCard';
+import { statusMeta, normalizeOrderStatus } from '../../components/canteen/OrderCard';
 import {
   playOrderChime,
   unlockAudio,
@@ -35,16 +37,35 @@ import {
 import { broadcastOrderEvent, subscribeToOrderUpdates } from '../../utils/orderSync';
 
 const STATUS_FILTERS = [
-  { id: 'pending', label: 'Pending' },
-  { id: 'approved', label: 'Accepted' },
-  { id: 'declined', label: 'Declined' },
-  { id: 'all', label: 'All' },
+  { id: 'pending', label: 'Pending', activeClass: 'bg-amber-500 text-white', idleClass: 'bg-amber-50 text-amber-800 border border-amber-200' },
+  { id: 'preparing', label: 'Preparing', activeClass: 'bg-sky-600 text-white', idleClass: 'bg-sky-50 text-sky-800 border border-sky-200' },
+  { id: 'ready', label: 'Ready', activeClass: 'bg-indigo-600 text-white', idleClass: 'bg-indigo-50 text-indigo-800 border border-indigo-200' },
+  { id: 'completed', label: 'Completed', activeClass: 'bg-emerald-600 text-white', idleClass: 'bg-emerald-50 text-emerald-800 border border-emerald-200' },
+  { id: 'declined', label: 'Declined', activeClass: 'bg-rose-600 text-white', idleClass: 'bg-rose-50 text-rose-800 border border-rose-200' },
+  { id: 'all', label: 'All', activeClass: 'bg-slate-900 text-white', idleClass: 'bg-white text-slate-700 border border-slate-200' },
 ];
+
+const NEXT_STATUS = {
+  pending: 'preparing',
+  preparing: 'ready',
+  ready: 'completed',
+};
+
+const NEXT_STATUS_ACTIONS = {
+  pending: { label: 'START PREPARING', Icon: Utensils, cls: 'bg-sky-600 hover:bg-sky-700' },
+  preparing: { label: 'MARK AS READY', Icon: Package, cls: 'bg-indigo-600 hover:bg-indigo-700' },
+  ready: { label: 'COMPLETE ORDER', Icon: CheckCircle2, cls: 'bg-emerald-600 hover:bg-emerald-700' },
+};
 
 const StaffOrders = () => {
   const { user } = useAuth();
-  const canExport = Boolean(user && ['admin', 'staff_admin', 'staff'].includes(user.role));
+  const { offices, selectedOfficeId, setSelectedOfficeId } = useOffice();
+  const isSuperAdmin = Boolean(user && (user.role === 'super_admin' || user.is_superuser));
+  const canExport = Boolean(user && ['super_admin', 'staff_admin', 'staff'].includes(user.role));
   const isStaff = user?.role === 'staff';
+  const officeLabel = user?.office_name
+    || user?.diner_profile?.office_name
+    || (user?.office_id ? `Office #${user.office_id}` : 'Assigned office');
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
@@ -91,9 +112,11 @@ const StaffOrders = () => {
     if (!isSilent) setLoading(true);
 
     try {
-      const response = await staffAPI.getOrders({
-        search: searchTerm,
-      });
+      const params = { search: searchTerm };
+      if (isSuperAdmin && selectedOfficeId !== 'all') {
+        params.office_id = selectedOfficeId;
+      }
+      const response = await api.get('/staff/orders/', { params });
 
       const orderList = Array.isArray(response.data.results)
         ? response.data.results
@@ -131,7 +154,7 @@ const StaffOrders = () => {
     } finally {
       if (!isSilent) setLoading(false);
     }
-  }, [searchTerm]);
+  }, [searchTerm, isSuperAdmin, selectedOfficeId]);
 
   // Initial fetch
   useEffect(() => {
@@ -141,13 +164,16 @@ const StaffOrders = () => {
   // Real-time synchronization via WebSocket / BroadcastChannel
   useEffect(() => {
     const unsubscribe = subscribeToOrderUpdates((event) => {
-      if (event?.action === 'order_created') {
+      const action = event?.action || '';
+      const isOrderEvent = event?.type === 'order_update' || event?.type === 'order_updated'
+        || action.startsWith('order_') || action === 'status_changed';
+      if (!isOrderEvent) return;
+
+      if (action === 'order_created') {
         playOrderChime();
         toast.info('🔔 New order received!', { icon: '🔔' });
-        fetchOrders(true);
-      } else if (event?.action === 'status_changed' || event?.action === 'order_accepted') {
-        fetchOrders(true);
       }
+      fetchOrders(true);
     });
 
     return unsubscribe;
@@ -175,28 +201,31 @@ const StaffOrders = () => {
     }
   };
 
-  // Staff accepts or declines order
+  // Staff advances an order to its next canonical status
   const updateOrderStatus = async (orderId, status) => {
     setUpdating((prev) => ({ ...prev, [orderId]: true }));
     try {
-      await staffAPI.updateOrderStatus(orderId, status);
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
+      const response = await staffAPI.updateOrderStatus(orderId, status);
+      const updatedStatus = normalizeOrderStatus(response?.data?.status || status);
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status: updatedStatus } : o)));
 
-      // Broadcast update across WebSockets and tabs so user is informed in real time
-      broadcastOrderEvent(status === 'approved' ? 'order_accepted' : 'order_declined', {
+      broadcastOrderEvent(`order_${updatedStatus}`, {
         orderId,
-        status,
+        status: updatedStatus,
       });
 
-      if (status === 'approved') {
-        toast.success(`Order #${orderId} accepted! User informed.`);
-      } else if (status === 'declined') {
+      if (updatedStatus === 'declined') {
         toast.info(`Order #${orderId} declined & refunded.`);
       } else {
-        toast.success(`Order #${orderId} updated.`);
+        toast.success(`Order #${orderId} marked ${updatedStatus}.`);
       }
     } catch (error) {
-      toast.error('Failed to update order');
+      if (error?.response?.status === 403) {
+        toast.error('You do not have permission to update orders for this office.');
+        await fetchOrders(false);
+        return;
+      }
+      toast.error(error?.response?.data?.error || 'Failed to update order');
     } finally {
       setUpdating((prev) => ({ ...prev, [orderId]: false }));
     }
@@ -205,16 +234,18 @@ const StaffOrders = () => {
   // Status counts
   const counts = useMemo(() => {
     const pending = orders.filter((o) => o.status === 'pending').length;
-    const approved = orders.filter((o) => o.status === 'approved').length;
+    const preparing = orders.filter((o) => o.status === 'preparing').length;
+    const ready = orders.filter((o) => o.status === 'ready').length;
+    const completed = orders.filter((o) => normalizeOrderStatus(o.status) === 'completed').length;
     const declined = orders.filter((o) => o.status === 'declined').length;
-    return { pending, approved, declined, all: orders.length };
+    return { pending, preparing, ready, completed, declined, all: orders.length };
   }, [orders]);
 
   // Filter orders
   const filteredOrders = useMemo(() => {
     return orders.filter((order) => {
-      if (statusFilter !== 'all' && order.status !== statusFilter) return false;
-      return true;
+      if (statusFilter === 'all') return true;
+      return normalizeOrderStatus(order.status) === statusFilter;
     });
   }, [orders, statusFilter]);
 
@@ -299,6 +330,31 @@ const StaffOrders = () => {
         />
       )}
 
+      <div className="flex flex-wrap items-center gap-2">
+        {isSuperAdmin ? (
+          <label className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 shadow-2xs">
+            <Building2 className="h-3.5 w-3.5 text-cobalt-600" />
+            <span className="text-[11px] font-bold text-ink-mute">Office</span>
+            <select
+              value={selectedOfficeId}
+              onChange={(event) => setSelectedOfficeId(event.target.value)}
+              aria-label="Filter orders by office"
+              className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-bold text-ink outline-none focus:border-cobalt-500"
+            >
+              <option value="all">All Offices</option>
+              {offices.map((office) => (
+                <option key={office.id} value={String(office.id)}>{office.name} ({office.code})</option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <span className="inline-flex items-center gap-1.5 rounded-xl border border-cobalt-200 bg-cobalt-50 px-2.5 py-1.5 text-xs font-bold text-cobalt-800 shadow-2xs">
+            <Building2 className="h-3.5 w-3.5 text-cobalt-700" />
+            {officeLabel}
+          </span>
+        )}
+      </div>
+
       {/* Filter and Search Bar: Compact & Mobile-friendly */}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center justify-between">
         {/* Status Filter Tabs */}
@@ -310,11 +366,11 @@ const StaffOrders = () => {
               <button
                 key={f.id}
                 onClick={() => setStatusFilter(f.id)}
-                className={`btn-tactile relative shrink-0 flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${active ? 'bg-cobalt-600 text-white' : 'text-ink-mute hover:text-ink'
+                className={`btn-tactile relative shrink-0 flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${active ? f.activeClass : f.idleClass
                   }`}
               >
                 <span>{f.label}</span>
-                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-tokens ${active ? 'bg-cobalt-700 text-white' : 'bg-slate-100 text-slate-600'
+                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-tokens ${active ? 'bg-white/20 text-white' : 'bg-white text-slate-600'
                   }`}>
                   {count}
                 </span>
@@ -352,9 +408,11 @@ const StaffOrders = () => {
       ) : filteredOrders.length > 0 ? (
         <div className="space-y-4">
           {filteredOrders.map((order) => {
-            const meta = statusMeta[order.status] || statusMeta.pending;
+            const status = normalizeOrderStatus(order.status);
+            const meta = statusMeta[status] || statusMeta.pending;
             const Icon = meta.Icon;
             const busy = updating[order.id];
+            const nextAction = NEXT_STATUS_ACTIONS[status];
 
             return (
               <motion.div
@@ -363,7 +421,7 @@ const StaffOrders = () => {
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.2 }}
-                className={`overflow-hidden rounded-3xl border bg-white shadow-card flex flex-col justify-between transition-all ${order.status === 'pending'
+                className={`overflow-hidden rounded-3xl border bg-white shadow-card flex flex-col justify-between transition-all ${status === 'pending'
                     ? 'border-amber-300 ring-4 ring-amber-400/15'
                     : 'border-slate-200/80'
                   }`}
@@ -373,13 +431,11 @@ const StaffOrders = () => {
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-4 sm:px-6 py-3.5 bg-slate-50/80">
                     <div className="flex flex-wrap items-center gap-3 min-w-0">
                       <span className="font-mono-tokens text-base sm:text-lg font-black text-cobalt-700 bg-cobalt-100/70 border border-cobalt-200 px-3 py-1 rounded-xl">
-                        #{order.id}
+                        #{order.order_number || order.id}
                       </span>
                       <div>
                         <h2 className="text-lg sm:text-xl font-black text-ink tracking-tight">
-                          {order.user_details?.first_name
-                            ? `${order.user_details.first_name} ${order.user_details.last_name || ''}`.trim()
-                            : (order.user_details?.username || 'Guest Diner')}
+                          {order.user_details?.name || order.user_details?.username || 'Guest Diner'}
                         </h2>
                         <div className="flex items-center gap-2 text-xs text-ink-mute mt-0.5">
                           {order.user_details?.user_id && (
@@ -388,6 +444,11 @@ const StaffOrders = () => {
                           {order.user_details?.work_shift && (
                             <span className="font-bold uppercase tracking-wider text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md text-[10px]">
                               {order.user_details.work_shift.replace('_shift', '')} Shift
+                            </span>
+                          )}
+                          {(order.office_name || order.office_id || officeLabel) && (
+                            <span className="font-bold text-[10px] text-cobalt-700 bg-cobalt-50 border border-cobalt-200 px-2 py-0.5 rounded-md">
+                              📍 {order.office_name || (order.office_id ? `Office #${order.office_id}` : officeLabel)}
                             </span>
                           )}
                         </div>
@@ -399,12 +460,9 @@ const StaffOrders = () => {
                         <Clock className="h-4 w-4" />
                         {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </span>
-                      <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold ${order.status === 'approved'
-                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                          : meta.cls
-                        }`}>
+                      <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold ${meta.cls}`}>
                         <Icon className="h-4 w-4" strokeWidth={2} />
-                        {order.status === 'approved' ? 'Accepted' : meta.label}
+                        {meta.label}
                       </span>
                     </div>
                   </div>
@@ -441,30 +499,32 @@ const StaffOrders = () => {
                     </span>
                   </div>
 
-                  {order.status === 'pending' ? (
+                  {nextAction ? (
                     <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                       <button
-                        onClick={() => updateOrderStatus(order.id, 'approved')}
+                        onClick={() => updateOrderStatus(order.id, NEXT_STATUS[status])}
                         disabled={busy}
-                        className="btn-tactile flex-1 inline-flex items-center justify-center gap-2.5 rounded-2xl bg-emerald-600 px-6 py-4 text-base sm:text-lg font-black text-white hover:bg-emerald-700 active:scale-[0.99] disabled:opacity-50 transition-all shadow-md hover:shadow-lg cursor-pointer"
+                        className={`btn-tactile flex-1 inline-flex items-center justify-center gap-2.5 rounded-2xl ${nextAction.cls} px-6 py-4 text-base sm:text-lg font-black text-white active:scale-[0.99] disabled:opacity-50 transition-all shadow-md hover:shadow-lg cursor-pointer`}
                       >
-                        {busy ? <Loader2 className="h-6 w-6 animate-spin" /> : <CheckCircle2 className="h-6 w-6" strokeWidth={2.5} />}
-                        <span>ACCEPT / APPROVE ORDER</span>
+                        {busy ? <Loader2 className="h-6 w-6 animate-spin" /> : <nextAction.Icon className="h-6 w-6" strokeWidth={2.5} />}
+                        <span>{nextAction.label}</span>
                       </button>
-                      <button
-                        onClick={() => updateOrderStatus(order.id, 'declined')}
-                        disabled={busy}
-                        className="btn-tactile inline-flex items-center justify-center gap-2 rounded-2xl border-2 border-red-200 bg-red-50 px-5 py-4 text-sm sm:text-base font-bold text-red-700 hover:bg-red-100 disabled:opacity-50 transition-colors cursor-pointer"
-                      >
-                        <XCircle className="h-5 w-5" />
-                        <span>Decline</span>
-                      </button>
+                      {status === 'pending' && (
+                        <button
+                          onClick={() => updateOrderStatus(order.id, 'declined')}
+                          disabled={busy}
+                          className="btn-tactile inline-flex items-center justify-center gap-2 rounded-2xl border-2 border-red-200 bg-red-50 px-5 py-4 text-sm sm:text-base font-bold text-red-700 hover:bg-red-100 disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          <XCircle className="h-5 w-5" />
+                          <span>Decline</span>
+                        </button>
+                      )}
                     </div>
-                  ) : order.status === 'approved' ? (
+                  ) : status === 'completed' ? (
                     <div className="flex items-center justify-between gap-3">
                       <span className="inline-flex items-center gap-2 text-sm font-bold text-emerald-800 bg-emerald-50 px-3.5 py-2 rounded-xl border border-emerald-200">
                         <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                        Order Accepted · Preparing
+                        Order Completed
                       </span>
                       <button
                         onClick={() => setSelectedReceiptOrder(order)}
@@ -474,7 +534,11 @@ const StaffOrders = () => {
                       </button>
                     </div>
                   ) : (
-                    <div className="flex justify-end">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className={`inline-flex items-center gap-2 text-sm font-bold px-3.5 py-2 rounded-xl border ${meta.cls}`}>
+                        <Icon className="h-4 w-4" />
+                        {meta.label}
+                      </span>
                       <button
                         onClick={() => setSelectedReceiptOrder(order)}
                         className="btn-tactile inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-ink-mute hover:text-cobalt-700 shadow-2xs"
@@ -504,6 +568,7 @@ const StaffOrders = () => {
           isOpen={Boolean(selectedReceiptOrder)}
           onClose={() => setSelectedReceiptOrder(null)}
           api={staffAPI}
+          onPermissionDenied={() => fetchOrders(false)}
         />
       )}
 
@@ -554,13 +619,13 @@ const StaffOrders = () => {
               {isStaff ? (
                 <>
                   <option value="staff_accepted">My Accepted Transactions (Accepted & fulfilled by you)</option>
-                  <option value="transactions">Kitchen Orders (All orders in kitchen)</option>
-                  <option value="menu">Kitchen Food Menu & Dish Catalogs</option>
+                  <option value="transactions">Office Orders (All orders in office)</option>
+                  <option value="menu">Office Food Menu & Dish Catalogs</option>
                 </>
               ) : (
                 <>
-                  <option value="transactions">Kitchen Food Transactions & Order Details</option>
-                  <option value="menu">Kitchen Food Menu & Dish Catalogs</option>
+                  <option value="transactions">Office Food Transactions & Order Details</option>
+                  <option value="menu">Office Food Menu & Dish Catalogs</option>
                 </>
               )}
             </select>

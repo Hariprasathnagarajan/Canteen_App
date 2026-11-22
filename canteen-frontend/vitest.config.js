@@ -4,6 +4,9 @@ import viteConfig from './vite.config.js';
 export default mergeConfig(
   viteConfig,
   defineConfig({
+    define: {
+      'process.env.NODE_ENV': JSON.stringify('development'),
+    },
     test: {
       globals: true,
       environment: 'jsdom',

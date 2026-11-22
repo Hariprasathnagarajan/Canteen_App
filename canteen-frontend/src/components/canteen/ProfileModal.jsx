@@ -7,11 +7,39 @@ import TokenPill from './TokenPill';
 import LogoutButton from '../LogoutButton';
 
 const ROLE_LABEL = {
+  super_admin: 'Super Administrator',
   admin: 'Administrator',
+  finance: 'Finance Team',
   staff_admin: 'Cafeteria Manager',
   staff: 'Cafeteria Crew',
   employee: 'Employee',
+  intern: 'Intern',
   guest: 'Guest',
+};
+
+const DINER_ROLES = ['employee', 'intern', 'guest'];
+
+const CATEGORY_LABEL = {
+  meal: 'Meal',
+  snack: 'Snack',
+  beverage: 'Bev',
+};
+
+const toNumber = (value) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+
+const readWallet = (user) => {
+  const profile = user?.diner_profile;
+  return {
+    daily_limit: profile?.daily_limit ?? user?.daily_limit ?? 0,
+    tokens_used_today: profile?.tokens_used_today ?? user?.tokens_used_today ?? 0,
+    daily_remaining: profile?.daily_remaining ?? user?.daily_remaining,
+    category_limits: profile?.category_limits ?? user?.category_limits ?? {},
+    category_usage: profile?.category_usage ?? user?.category_usage ?? {},
+    category_remaining: profile?.category_remaining ?? user?.category_remaining ?? {},
+  };
 };
 
 const ProfileModal = ({ isOpen, onClose }) => {
@@ -22,15 +50,53 @@ const ProfileModal = ({ isOpen, onClose }) => {
     if (!isOpen) setView('summary');
   }, [isOpen]);
 
-  const displayName =
-    [user?.first_name, user?.last_name].filter(Boolean).join(' ') || user?.name || user?.username || 'Member';
+  const displayName = user?.name || user?.username || 'Member';
+  const isDiner = DINER_ROLES.includes(user?.role);
 
-  const officeName = user?.office_name || user?.active_kitchen?.office_name || (user?.role === 'admin' ? 'All Offices' : '—');
+  const officeName = user?.office_name || user?.diner_profile?.office_name || (['admin', 'super_admin', 'finance'].includes(user?.role) ? 'All Offices' : '—');
+
+  const wallet = readWallet(user);
+  const dailyLimit = toNumber(wallet.daily_limit);
+  const usedToday = toNumber(wallet.tokens_used_today);
+  const dailyRemaining = wallet.daily_remaining == null
+    ? Math.max(0, dailyLimit - usedToday)
+    : toNumber(wallet.daily_remaining);
+  const categorySummary = Object.keys(CATEGORY_LABEL)
+    .map((key) => {
+      const limit = toNumber(wallet.category_limits?.[key]);
+      const used = toNumber(wallet.category_usage?.[key]);
+      const remaining = wallet.category_remaining?.[key] == null
+        ? Math.max(0, limit - used)
+        : toNumber(wallet.category_remaining[key]);
+      return limit > 0 || used > 0 ? `${CATEGORY_LABEL[key]} ${remaining}/${limit}` : null;
+    })
+    .filter(Boolean)
+    .join(' · ');
 
   const rows = [
     { Icon: BadgeCheck, label: 'Employee ID', value: user?.user_id || '—', mono: true },
-    ...(['employee', 'guest'].includes(user?.role)
-      ? [{ Icon: Coins, label: 'Tokens', value: `${user?.tokens ?? 0} tk`, accent: true }]
+    ...(isDiner
+      ? [
+          {
+            Icon: Coins,
+            label: 'Monthly Tokens',
+            value: `${user?.diner_profile?.monthly_tokens ?? user?.monthly_tokens ?? user?.tokens ?? 0} tk`,
+            accent: true,
+          },
+          ...(dailyLimit > 0
+            ? [
+                {
+                  Icon: Coins,
+                  label: 'Shift Spend',
+                  value: `${usedToday} / ${dailyLimit} tk · ${dailyRemaining} left`,
+                  accent: true,
+                },
+              ]
+            : []),
+          ...(categorySummary
+            ? [{ Icon: Coins, label: 'Category Limits', value: categorySummary }]
+            : []),
+        ]
       : []),
     { Icon: User, label: 'Role', value: (ROLE_LABEL[user?.role] || user?.role || 'Employee') },
     { Icon: Building2, label: 'Office', value: officeName },
@@ -55,9 +121,12 @@ const ProfileModal = ({ isOpen, onClose }) => {
               <p className="truncate font-mono-tokens text-[11px] text-slate-300">
                 @{user?.username} · {user?.role}
               </p>
-              {['employee', 'guest'].includes(user?.role) && (
-                <div className="mt-1.5">
-                  <TokenPill value={user?.tokens ?? 0} tone="dark" />
+              {isDiner && (
+                <div className="mt-1.5 flex items-center gap-2">
+                  <TokenPill
+                    value={user?.diner_profile?.monthly_tokens ?? user?.monthly_tokens ?? user?.tokens ?? 0}
+                    tone="dark"
+                  />
                 </div>
               )}
             </div>

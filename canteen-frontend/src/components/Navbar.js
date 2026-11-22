@@ -1,78 +1,88 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { LayoutGrid, Users, Coins, UtensilsCrossed, ClipboardList, Menu as MenuIcon, X, ChevronRight } from 'lucide-react';
+import { Menu as MenuIcon, X, ChevronRight, ChevronDown } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useProfileModal } from '../context/ProfileModalContext';
 import vdartLogo from '../assets/vdart.svg';
 import LogoutButton from './LogoutButton';
 import TokenPill from './canteen/TokenPill';
+import OfficeSwitcher from './common/OfficeSwitcher';
+import { SUPER_ADMIN_GROUPS, getNavConfigForRole } from '../utils/navigation';
+
+const DINER_ROLES = ['employee', 'intern', 'guest'];
 
 const Navbar = () => {
   const { user, isAuthenticated, loading } = useAuth();
   const { openProfile } = useProfileModal();
   const location = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [openDropdown, setOpenDropdown] = useState(null);
+  const desktopNavRef = useRef(null);
 
+  // Close menus on route navigation
   useEffect(() => {
     setMenuOpen(false);
+    setOpenDropdown(null);
   }, [location.pathname]);
 
+  // Close menus on Escape key
   useEffect(() => {
-    if (!menuOpen) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') setMenuOpen(false);
+      if (e.key === 'Escape') {
+        setMenuOpen(false);
+        setOpenDropdown(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [menuOpen]);
+  }, []);
 
-  const getNavItems = () => {
-    if (!user) return [];
-    switch (user.role) {
-      case 'admin':
-        return [
-          { name: 'Dashboard', path: '/admin/dashboard', icon: LayoutGrid },
-          { name: 'Users', path: '/admin/users', icon: Users },
-          { name: 'Tokens', path: '/admin/tokens', icon: Coins },
-        ];
-      case 'staff_admin':
-        return [
-          { name: 'Cafeteria Analytics', path: '/staff-admin/dashboard', icon: LayoutGrid },
-          { name: 'Staff Crew', path: '/admin/users', icon: Users },
-          { name: 'Order Queue', path: '/staff/orders', icon: ClipboardList },
-          { name: 'Menu', path: '/staff/menu', icon: UtensilsCrossed },
-        ];
-      case 'staff':
-        return [
-          { name: 'Orders', path: '/staff/orders', icon: ClipboardList },
-          { name: 'Menu', path: '/staff/menu', icon: UtensilsCrossed },
-        ];
-      case 'employee':
-        return [
-          { name: 'Menu', path: '/employee/menu', icon: UtensilsCrossed },
-          { name: 'My Orders', path: '/employee/orders', icon: ClipboardList },
-        ];
-      case 'guest':
-        return [
-          { name: 'Menu', path: '/guest/menu', icon: UtensilsCrossed },
-          { name: 'My Orders', path: '/guest/orders', icon: ClipboardList },
-        ];
-      default:
-        return [];
-    }
+  // Close dropdown on outside click
+  useEffect(() => {
+    if (!openDropdown) return undefined;
+    const handleClickOutside = (e) => {
+      if (desktopNavRef.current && !desktopNavRef.current.contains(e.target)) {
+        setOpenDropdown(null);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [openDropdown]);
+
+  const isSuperAdmin = user?.role === 'super_admin';
+  const isDiner = DINER_ROLES.includes(user?.role);
+  const standardNavItems = !isSuperAdmin && user ? getNavConfigForRole(user.role) : [];
+
+  const isPathActive = (path) => {
+    if (!path) return false;
+    if (location.pathname === path) return true;
+    if (path === '/admin/orders' && (location.pathname === '/staff/orders' || location.pathname.startsWith('/staff/orders/'))) return true;
+    if (path === '/admin/menu' && (location.pathname === '/staff/menu' || location.pathname.startsWith('/staff/menu/'))) return true;
+    if (path === '/admin/analytics' && (location.pathname === '/staff-admin/dashboard' || location.pathname.startsWith('/staff-admin/dashboard/'))) return true;
+    if (path === '/finance' && location.pathname.startsWith('/finance')) return true;
+    if (path === '/staff/claims' && (location.pathname === '/staff-admin/claims' || location.pathname === '/staff/claims')) return true;
+    return location.pathname.startsWith(path + '/');
   };
 
-  const navItems = getNavItems();
-  const isActive = (path) => location.pathname === path || location.pathname.startsWith(path + '/');
+  const isGroupActive = (item) => {
+    if (item.path) return isPathActive(item.path);
+    if (Array.isArray(item.children)) {
+      return item.children.some((child) => isPathActive(child.path));
+    }
+    return false;
+  };
 
   if (loading || !isAuthenticated) return null;
 
   const roleBadge = {
-    admin: 'bg-ink text-white border-ink',
+    super_admin: 'bg-ink text-white border-ink',
+    admin: 'bg-cobalt-100 text-cobalt-800 border-cobalt-200',
+    finance: 'bg-amber-100 text-amber-800 border-amber-200',
     staff_admin: 'bg-indigo-100 text-indigo-800 border-indigo-200',
     staff: 'bg-leaf-50 text-leaf-700 border-leaf-600/30',
     employee: 'bg-cobalt-50 text-cobalt-700 border-cobalt-200',
+    intern: 'bg-teal-50 text-teal-700 border-teal-200',
     guest: 'bg-slate-100 text-slate-700 border-slate-200',
   };
 
@@ -86,37 +96,144 @@ const Navbar = () => {
           </Link>
 
           {/* Desktop/Laptop Navigation Bar (Hidden on Mobile) */}
-          <div className="hidden items-center gap-1 rounded-full border border-slate-200/80 bg-white/70 p-1 lg:flex">
-            {navItems.map((item) => {
-              const active = isActive(item.path);
-              const Icon = item.icon;
-              return (
-                <Link
-                  key={item.path}
-                  to={item.path}
-                  className={`relative inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold transition-colors duration-200 ${
-                    active ? 'text-white' : 'text-ink-soft hover:text-ink'
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="nav-pill"
-                      transition={{ type: 'spring', stiffness: 380, damping: 32 }}
-                      className="absolute inset-0 rounded-full bg-cobalt-600"
-                    />
-                  )}
-                  <Icon className="relative z-10 h-4 w-4" strokeWidth={2} />
-                  <span className="relative z-10">{item.name}</span>
-                </Link>
-              );
-            })}
+          <div
+            ref={desktopNavRef}
+            className="hidden items-center gap-1 rounded-full border border-slate-200/80 bg-white/70 p-1 lg:flex"
+          >
+            {isSuperAdmin ? (
+              SUPER_ADMIN_GROUPS.map((item) => {
+                const groupActive = isGroupActive(item);
+                const Icon = item.icon;
+                const hasChildren = Array.isArray(item.children) && item.children.length > 0;
+                const isOpen = openDropdown === item.id;
+
+                if (!hasChildren) {
+                  return (
+                    <Link
+                      key={item.id}
+                      to={item.path}
+                      className={`relative inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-[13px] font-semibold transition-colors duration-200 xl:px-4 xl:text-sm ${
+                        groupActive ? 'text-white' : 'text-ink-soft hover:text-ink'
+                      }`}
+                    >
+                      {groupActive && (
+                        <motion.span
+                          layoutId="nav-pill"
+                          transition={{ type: 'spring', stiffness: 380, damping: 32 }}
+                          className="absolute inset-0 rounded-full bg-cobalt-600"
+                        />
+                      )}
+                      {Icon && <Icon className="relative z-10 h-4 w-4" strokeWidth={2} />}
+                      <span className="relative z-10">{item.label || item.name}</span>
+                    </Link>
+                  );
+                }
+
+                return (
+                  <div key={item.id} className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setOpenDropdown((prev) => (prev === item.id ? null : item.id))}
+                      aria-haspopup="menu"
+                      aria-expanded={isOpen}
+                      className={`relative inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-[13px] font-semibold transition-colors duration-200 xl:px-4 xl:text-sm ${
+                        groupActive ? 'text-white' : 'text-ink-soft hover:text-ink'
+                      }`}
+                    >
+                      {groupActive && (
+                        <motion.span
+                          layoutId="nav-pill"
+                          transition={{ type: 'spring', stiffness: 380, damping: 32 }}
+                          className="absolute inset-0 rounded-full bg-cobalt-600"
+                        />
+                      )}
+                      <span className="relative z-10">{item.label || item.name}</span>
+                      <ChevronDown
+                        className={`relative z-10 h-3.5 w-3.5 transition-transform duration-200 ${
+                          isOpen ? 'rotate-180' : ''
+                        }`}
+                        strokeWidth={2.2}
+                      />
+                    </button>
+
+                    <AnimatePresence>
+                      {isOpen && (
+                        <motion.div
+                          role="menu"
+                          initial={{ opacity: 0, y: 6, scale: 0.96 }}
+                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                          exit={{ opacity: 0, y: 4, scale: 0.96 }}
+                          transition={{ duration: 0.15 }}
+                          className="absolute left-0 mt-2 min-w-[200px] overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 p-1.5 shadow-xl backdrop-blur-md z-50"
+                        >
+                          {item.children.map((child) => {
+                            const childActive = isPathActive(child.path);
+                            const ChildIcon = child.icon;
+                            return (
+                              <Link
+                                key={child.id}
+                                to={child.path}
+                                role="menuitem"
+                                onClick={() => setOpenDropdown(null)}
+                                className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold transition-colors ${
+                                  childActive
+                                    ? 'bg-cobalt-50 text-cobalt-700 font-bold'
+                                    : 'text-slate-700 hover:bg-slate-100/80 hover:text-ink'
+                                }`}
+                              >
+                                {ChildIcon && (
+                                  <ChildIcon
+                                    className={`h-4 w-4 ${childActive ? 'text-cobalt-600' : 'text-slate-400'}`}
+                                    strokeWidth={2}
+                                  />
+                                )}
+                                <span>{child.label || child.name}</span>
+                              </Link>
+                            );
+                          })}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                );
+              })
+            ) : (
+              standardNavItems.map((item) => {
+                const active = isPathActive(item.path);
+                const Icon = item.icon;
+                return (
+                  <Link
+                    key={item.path}
+                    to={item.path}
+                    className={`relative inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-[13px] font-semibold transition-colors duration-200 xl:px-4 xl:text-sm ${
+                      active ? 'text-white' : 'text-ink-soft hover:text-ink'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="nav-pill"
+                        transition={{ type: 'spring', stiffness: 380, damping: 32 }}
+                        className="absolute inset-0 rounded-full bg-cobalt-600"
+                      />
+                    )}
+                    {Icon && <Icon className="relative z-10 h-4 w-4" strokeWidth={2} />}
+                    <span className="relative z-10">{item.label || item.name}</span>
+                  </Link>
+                );
+              })
+            )}
           </div>
 
           {/* Right side items */}
           <div className="flex items-center gap-2 sm:gap-2.5">
-            {/* Live tokens always visible on mobile & desktop for employee/guest */}
-            {(user?.role === 'employee' || user?.role === 'guest') && (
-              <TokenPill value={user?.tokens ?? 0} tone="light" />
+            <OfficeSwitcher />
+
+            {/* Monthly wallet pill: diners only */}
+            {isDiner && (
+              <TokenPill
+                value={user?.diner_profile?.monthly_tokens ?? user?.monthly_tokens ?? user?.tokens ?? 0}
+                tone="light"
+              />
             )}
 
             {/* Desktop user profile badge (Hidden on mobile) → opens profile modal */}
@@ -170,7 +287,7 @@ const Navbar = () => {
               transition={{ type: 'spring', stiffness: 380, damping: 32 }}
               className="lg:hidden"
             >
-              <div className="border-t border-slate-200/80 px-3 py-3">
+              <div className="max-h-[calc(100vh-5rem)] overflow-y-auto border-t border-slate-200/80 px-3 py-3">
                 {/* Signed-in user → opens profile modal */}
                 <button
                   type="button"
@@ -193,23 +310,74 @@ const Navbar = () => {
                 </button>
 
                 {/* Navigation links */}
-                <div className="mt-2 space-y-0.5">
-                  {navItems.map((item) => {
-                    const active = isActive(item.path);
-                    const Icon = item.icon;
-                    return (
-                      <Link
-                        key={item.path}
-                        to={item.path}
-                        className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors ${
-                          active ? 'bg-cobalt-600 text-white' : 'text-ink-soft hover:bg-paper-dark hover:text-ink'
-                        }`}
-                      >
-                        <Icon className="h-4 w-4" strokeWidth={2} />
-                        {item.name}
-                      </Link>
-                    );
-                  })}
+                <div className="mt-2 space-y-1">
+                  {isSuperAdmin ? (
+                    SUPER_ADMIN_GROUPS.map((item) => {
+                      const hasChildren = Array.isArray(item.children) && item.children.length > 0;
+                      if (!hasChildren) {
+                        const active = isPathActive(item.path);
+                        const Icon = item.icon;
+                        return (
+                          <Link
+                            key={item.id}
+                            to={item.path}
+                            onClick={() => setMenuOpen(false)}
+                            className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors ${
+                              active ? 'bg-cobalt-600 text-white' : 'text-ink-soft hover:bg-paper-dark hover:text-ink'
+                            }`}
+                          >
+                            {Icon && <Icon className="h-4 w-4" strokeWidth={2} />}
+                            <span>{item.label || item.name}</span>
+                          </Link>
+                        );
+                      }
+
+                      return (
+                        <div key={item.id} className="pt-2 pb-1">
+                          <div className="px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                            {item.label || item.name}
+                          </div>
+                          <div className="mt-0.5 space-y-0.5 pl-2 border-l-2 border-slate-200/60 ml-3">
+                            {item.children.map((child) => {
+                              const active = isPathActive(child.path);
+                              const ChildIcon = child.icon;
+                              return (
+                                <Link
+                                  key={child.id}
+                                  to={child.path}
+                                  onClick={() => setMenuOpen(false)}
+                                  className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-semibold transition-colors ${
+                                    active ? 'bg-cobalt-600 text-white' : 'text-ink-soft hover:bg-paper-dark hover:text-ink'
+                                  }`}
+                                >
+                                  {ChildIcon && <ChildIcon className="h-4 w-4" strokeWidth={2} />}
+                                  <span>{child.label || child.name}</span>
+                                </Link>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    standardNavItems.map((item) => {
+                      const active = isPathActive(item.path);
+                      const Icon = item.icon;
+                      return (
+                        <Link
+                          key={item.path}
+                          to={item.path}
+                          onClick={() => setMenuOpen(false)}
+                          className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors ${
+                            active ? 'bg-cobalt-600 text-white' : 'text-ink-soft hover:bg-paper-dark hover:text-ink'
+                          }`}
+                        >
+                          {Icon && <Icon className="h-4 w-4" strokeWidth={2} />}
+                          <span>{item.label || item.name}</span>
+                        </Link>
+                      );
+                    })
+                  )}
                 </div>
 
                 {/* Logout */}

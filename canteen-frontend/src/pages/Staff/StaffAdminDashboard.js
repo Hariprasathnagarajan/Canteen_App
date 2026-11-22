@@ -13,41 +13,27 @@ import {
   XCircle, 
   AlertCircle, 
   ClipboardList,
-  Coffee, 
-  Download,
-  Calendar,
   Layers,
   Sparkles,
   Users,
-  FileSpreadsheet,
-  FileText,
-  Loader2
 } from 'lucide-react';
-import { staffAdminAPI, reportsAPI } from '../../utils/api';
-import { useAuth } from '../../context/AuthContext';
+import { adminAPI, staffAdminAPI } from '../../utils/api';
 import { toast } from 'react-toastify';
 import SectionHeading from '../../components/canteen/SectionHeading';
 import ReceiptModal from '../../components/canteen/ReceiptModal';
 import VegBadge from '../../components/canteen/VegBadge';
-import DateRangePicker from '../../components/canteen/DateRangePicker';
-import Modal from '../../components/Modal';
+import RoleExportCenter from '../../components/common/RoleExportCenter';
 
 const spring = { type: 'spring', stiffness: 120, damping: 20 };
 
 const StaffAdminDashboard = () => {
-  const { user } = useAuth();
   const [loading, setLoading] = useState(true);
   const [dashboardData, setDashboardData] = useState(null);
+  const [shiftOptions, setShiftOptions] = useState([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [shiftFilter, setShiftFilter] = useState('all');
   const [selectedReceiptOrder, setSelectedReceiptOrder] = useState(null);
-  const [exporting, setExporting] = useState(false);
-  const [showDatePicker, setShowDatePicker] = useState(false);
-  const [showExportModal, setShowExportModal] = useState(false);
-  const [exportFormat, setExportFormat] = useState('xlsx');
-  const [exportReportType, setExportReportType] = useState('transactions');
-  const [exportRange, setExportRange] = useState({ startDate: '', endDate: '' });
 
   const fetchDashboardData = useCallback(async () => {
     try {
@@ -65,29 +51,11 @@ const StaffAdminDashboard = () => {
     fetchDashboardData();
   }, [fetchDashboardData]);
 
-  const handleExportTransactions = async (format = exportFormat, reportType = exportReportType) => {
-    if (exportRange.startDate && exportRange.endDate && exportRange.startDate > exportRange.endDate) {
-      toast.error('The "From" date must be on or before the "To" date.');
-      return;
-    }
-    try {
-      setExporting(true);
-      const hasRange = exportRange.startDate && exportRange.endDate;
-      await reportsAPI.downloadReportFile({
-        format,
-        report_type: reportType,
-        cycle: hasRange ? undefined : 'current',
-        start_date: exportRange.startDate || undefined,
-        end_date: exportRange.endDate || undefined,
-      });
-      toast.success(`Audit report exported successfully (${format.toUpperCase()})!`);
-      setShowExportModal(false);
-    } catch (err) {
-      toast.error(err.response?.data?.error || err.message || 'Failed to export cafeteria transactions');
-    } finally {
-      setExporting(false);
-    }
-  };
+  useEffect(() => {
+    adminAPI.getFilterOptions()
+      .then(({ data }) => setShiftOptions(data?.work_shifts || []))
+      .catch((err) => console.error('Failed to load active work shifts:', err));
+  }, []);
 
   // Filtered live cafeteria transactions
   const filteredTransactions = useMemo(() => {
@@ -104,14 +72,14 @@ const StaffAdminDashboard = () => {
 
       // Status filter
       let matchStatus = true;
-      if (statusFilter === 'in_kitchen') {
+      if (statusFilter === 'preparing') {
         matchStatus = tx.status === 'pending' || tx.status === 'approved';
       } else if (statusFilter !== 'all') {
         matchStatus = tx.status === statusFilter;
       }
 
       // Shift filter
-      const matchShift = shiftFilter === 'all' || (tx.work_shift || 'day') === shiftFilter;
+      const matchShift = shiftFilter === 'all' || tx.work_shift === shiftFilter;
 
       return matchSearch && matchStatus && matchShift;
     });
@@ -151,26 +119,6 @@ const StaffAdminDashboard = () => {
         right={
           <div className="flex items-center gap-2">
             <button
-              onClick={() => setShowDatePicker((v) => !v)}
-              aria-expanded={showDatePicker}
-              className={`btn-tactile inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold shadow-2xs transition-colors ${
-                showDatePicker || (exportRange.startDate && exportRange.endDate)
-                  ? 'border-cobalt-300 bg-cobalt-50 text-cobalt-800 hover:bg-cobalt-100'
-                  : 'border-slate-200 bg-white text-ink hover:bg-slate-50'
-              }`}
-            >
-              <Calendar className="h-3.5 w-3.5 text-cobalt-600" />
-              {exportRange.startDate && exportRange.endDate ? 'Date Range Set' : 'Date Range'}
-            </button>
-            <button
-              onClick={() => setShowExportModal(true)}
-              disabled={exporting}
-              className="btn-tactile inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-900 shadow-2xs hover:bg-emerald-100 transition-colors"
-            >
-              {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-700" /> : <Download className="h-3.5 w-3.5 text-emerald-700" />}
-              Export Audit Logs
-            </button>
-            <button
               onClick={fetchDashboardData}
               className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-ink shadow-2xs hover:bg-slate-50 transition-colors"
             >
@@ -180,53 +128,15 @@ const StaffAdminDashboard = () => {
         }
       />
 
-      <AnimatePresence>
-        {showDatePicker && (
-          <motion.div
-            initial={{ opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            transition={spring}
-          >
-            <DateRangePicker
-              startDate={exportRange.startDate}
-              endDate={exportRange.endDate}
-              onChange={setExportRange}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <RoleExportCenter compact />
 
-      {/* Top Metric Cards */}
+      {/* Top Metric Cards (Ordered: Total Orders, Pending Orders, Completed Orders, Total Revenue) */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        {/* Today's Token Revenue */}
+        {/* 1. Total Orders */}
         <motion.div
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ ...spring, delay: 0 }}
-          className="rounded-3xl border border-emerald-200/90 bg-gradient-to-br from-emerald-50/90 to-emerald-100/50 p-5 text-emerald-950 shadow-2xs"
-        >
-          <div className="flex items-center justify-between">
-            <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-emerald-600 text-white shadow-2xs">
-              <TrendingUp className="h-5 w-5" />
-            </span>
-            <span className="font-mono-tokens text-[11px] font-bold uppercase tracking-wider text-emerald-800">
-              Today's Food Revenue
-            </span>
-          </div>
-          <p className="mt-3 font-mono-tokens text-3xl font-black tracking-tight text-emerald-950">
-            {dashboardData?.today_tokens_revenue ?? 0} <span className="text-base font-medium font-sans text-emerald-800">tokens</span>
-          </p>
-          <p className="mt-1 text-xs text-emerald-800 font-medium">
-            7-Day volume: <strong className="font-mono-tokens">{dashboardData?.week_tokens_revenue ?? 0} tk</strong>
-          </p>
-        </motion.div>
-
-        {/* Dishes Served */}
-        <motion.div
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ ...spring, delay: 0.05 }}
           className="rounded-3xl border border-cobalt-200/90 bg-gradient-to-br from-cobalt-50/90 to-cobalt-100/50 p-5 text-cobalt-950 shadow-2xs"
         >
           <div className="flex items-center justify-between">
@@ -234,45 +144,22 @@ const StaffAdminDashboard = () => {
               <UtensilsCrossed className="h-5 w-5" />
             </span>
             <span className="font-mono-tokens text-[11px] font-bold uppercase tracking-wider text-cobalt-800">
-              Dishes Plated Today
+              Total Orders
             </span>
           </div>
           <p className="mt-3 font-mono-tokens text-3xl font-black tracking-tight text-cobalt-950">
-            {dashboardData?.today_dishes_served ?? 0} <span className="text-base font-medium font-sans text-cobalt-800">items</span>
+            {dashboardData?.total_orders ?? dashboardData?.today_orders_count ?? 0} <span className="text-base font-medium font-sans text-cobalt-800">orders</span>
           </p>
           <p className="mt-1 text-xs text-cobalt-800 font-medium">
-            Across meals, snacks & drinks
+            {dashboardData?.today_dishes_served ?? 0} dishes plated today
           </p>
         </motion.div>
 
-        {/* Completed Transactions */}
+        {/* 2. Pending Orders Queue */}
         <motion.div
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ ...spring, delay: 0.1 }}
-          className="rounded-3xl border border-slate-200/80 bg-white p-5 shadow-2xs"
-        >
-          <div className="flex items-center justify-between">
-            <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-leaf-50 text-leaf-700 border border-leaf-200 shadow-2xs">
-              <CheckCircle2 className="h-5 w-5" />
-            </span>
-            <span className="font-mono-tokens text-[11px] font-bold uppercase tracking-wider text-ink-mute">
-              Completed Orders
-            </span>
-          </div>
-          <p className="mt-3 font-mono-tokens text-3xl font-black tracking-tight text-ink">
-            {dashboardData?.today_orders_count ?? 0}
-          </p>
-          <p className="mt-1 text-xs text-ink-mute">
-            {queue.declined + queue.cancelled} cancelled / declined today
-          </p>
-        </motion.div>
-
-        {/* Active Order Queue */}
-        <motion.div
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ ...spring, delay: 0.15 }}
+          transition={{ ...spring, delay: 0.05 }}
           className="rounded-3xl border border-amber-200/90 bg-gradient-to-br from-amber-50/90 to-amber-100/50 p-5 text-amber-950 shadow-2xs"
         >
           <div className="flex items-center justify-between">
@@ -280,19 +167,65 @@ const StaffAdminDashboard = () => {
               <ClipboardList className="h-5 w-5" />
             </span>
             <span className="font-mono-tokens text-[11px] font-bold uppercase tracking-wider text-amber-900">
-              Order Queue
+              Pending Orders
             </span>
           </div>
           <div className="mt-3 flex items-baseline gap-2">
             <span className="font-mono-tokens text-3xl font-black text-amber-950">
-              {queue.pending + queue.approved}
+              {dashboardData?.pending_orders ?? queue.pending ?? 0}
             </span>
-            <span className="text-xs font-semibold text-amber-800">
-              ({queue.pending} pending · {queue.approved} preparing)
-            </span>
+            {dashboardData?.pending_orders > 0 && (
+              <span className="text-xs font-bold text-amber-800 animate-pulse">Action needed</span>
+            )}
           </div>
           <p className="mt-1 text-xs text-amber-900 font-medium">
-            Awaiting pickup / counter verification
+            Awaiting preparation
+          </p>
+        </motion.div>
+
+        {/* 3. Completed Orders (Unified: Approved + Completed) */}
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ ...spring, delay: 0.1 }}
+          className="rounded-3xl border border-slate-200/80 bg-white p-5 shadow-2xs"
+        >
+          <div className="flex items-center justify-between">
+            <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-700 border border-emerald-200 shadow-2xs">
+              <CheckCircle2 className="h-5 w-5" />
+            </span>
+            <span className="font-mono-tokens text-[11px] font-bold uppercase tracking-wider text-ink-mute">
+              Completed Orders
+            </span>
+          </div>
+          <p className="mt-3 font-mono-tokens text-3xl font-black tracking-tight text-ink">
+            {dashboardData?.completed_orders ?? (queue.approved + queue.completed)}
+          </p>
+          <p className="mt-1 text-xs text-ink-mute">
+            Fulfilled orders (Approved & Completed)
+          </p>
+        </motion.div>
+
+        {/* 4. Total Token Revenue */}
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ ...spring, delay: 0.15 }}
+          className="rounded-3xl border border-emerald-200/90 bg-gradient-to-br from-emerald-50/90 to-emerald-100/50 p-5 text-emerald-950 shadow-2xs"
+        >
+          <div className="flex items-center justify-between">
+            <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-emerald-600 text-white shadow-2xs">
+              <TrendingUp className="h-5 w-5" />
+            </span>
+            <span className="font-mono-tokens text-[11px] font-bold uppercase tracking-wider text-emerald-800">
+              Total Revenue
+            </span>
+          </div>
+          <p className="mt-3 font-mono-tokens text-3xl font-black tracking-tight text-emerald-950">
+            {dashboardData?.total_revenue_tokens ?? dashboardData?.today_tokens_revenue ?? 0} <span className="text-base font-medium font-sans text-emerald-800">tokens</span>
+          </p>
+          <p className="mt-1 text-xs text-emerald-800 font-medium">
+            Cash Volume: <strong className="font-mono-tokens">₹{Number(dashboardData?.total_revenue_inr ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong>
           </p>
         </motion.div>
       </div>
@@ -483,7 +416,7 @@ const StaffAdminDashboard = () => {
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-ink outline-none focus:border-cobalt-500"
             >
               <option value="all">All Statuses</option>
-              <option value="in_kitchen">Preparing</option>
+              <option value="preparing">Preparing</option>
               <option value="completed">Completed</option>
               <option value="declined">Declined</option>
               <option value="cancelled">Cancelled</option>
@@ -496,18 +429,11 @@ const StaffAdminDashboard = () => {
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-ink outline-none focus:border-cobalt-500"
             >
               <option value="all">All Shifts</option>
-              <option value="day">Day Shift</option>
-              <option value="mid">Mid Shift</option>
-              <option value="night">Night Shift</option>
+              {shiftOptions.map((shift) => (
+                <option key={shift.value} value={shift.value}>{shift.label} Shift</option>
+              ))}
             </select>
 
-            <button
-              onClick={() => handleExportTransactions('csv')}
-              disabled={exporting}
-              className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-ink hover:bg-slate-100"
-            >
-              <Download className="h-3 w-3" /> CSV
-            </button>
           </div>
         </div>
 
@@ -594,87 +520,6 @@ const StaffAdminDashboard = () => {
         />
       )}
 
-      {/* Role-Based Export Audit Modal */}
-      <Modal
-        isOpen={showExportModal}
-        onClose={() => setShowExportModal(false)}
-        title="Export Kitchen & Hierarchy Audit Logs"
-        subtitle="Download kitchen transactions, food menu catalogs, and office consumption summaries"
-        maxWidth="max-w-md"
-      >
-        <div className="space-y-4">
-          {/* Format selection */}
-          <div>
-            <label className="block text-xs font-bold text-ink mb-2">Export Format</label>
-            <div className="grid grid-cols-3 gap-2">
-              {[
-                { id: 'xlsx', label: 'Excel Workbook', ext: '.xlsx', Icon: FileSpreadsheet },
-                { id: 'csv', label: 'CSV File', ext: '.csv', Icon: FileSpreadsheet },
-                { id: 'pdf', label: 'PDF Document', ext: '.pdf', Icon: FileText },
-              ].map((fmt) => (
-                <button
-                  key={fmt.id}
-                  type="button"
-                  onClick={() => setExportFormat(fmt.id)}
-                  className={`flex flex-col items-center justify-center p-2.5 rounded-2xl border text-center transition-all ${
-                    exportFormat === fmt.id
-                      ? 'border-emerald-600 bg-emerald-50/70 text-emerald-900 ring-2 ring-emerald-500/20'
-                      : 'border-slate-200 bg-white text-ink hover:border-slate-300'
-                  }`}
-                >
-                  <fmt.Icon className={`h-4 w-4 mb-1 ${exportFormat === fmt.id ? 'text-emerald-600' : 'text-slate-400'}`} />
-                  <span className="text-[11px] font-bold">{fmt.label}</span>
-                  <span className="text-[9px] text-ink-mute font-mono">{fmt.ext}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Scope selection */}
-          <div>
-            <label className="block text-xs font-bold text-ink mb-1.5">Report Scope</label>
-            <select
-              value={exportReportType}
-              onChange={(e) => setExportReportType(e.target.value)}
-              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-ink outline-none focus:border-emerald-500"
-            >
-              <option value="transactions">Kitchen Food Transactions & Order Details (Includes staff who accepted)</option>
-              <option value="menu">Kitchen Food Menu & Dish Audit Log (Pricing, Veg/Non-Veg, Live Counters)</option>
-              <option value="allocations">Office Diners Token Consumption Summary</option>
-            </select>
-          </div>
-
-          {/* Date range filter */}
-          <div>
-            <label className="block text-xs font-bold text-ink mb-1.5">Date Range (Optional)</label>
-            <DateRangePicker
-              startDate={exportRange.startDate}
-              endDate={exportRange.endDate}
-              onChange={setExportRange}
-            />
-          </div>
-
-          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setShowExportModal(false)}
-              disabled={exporting}
-              className="btn-tactile rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-ink hover:bg-slate-50"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={() => handleExportTransactions(exportFormat, exportReportType)}
-              disabled={exporting}
-              className="btn-tactile inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors shadow-2xs"
-            >
-              {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-              Download {exportFormat.toUpperCase()}
-            </button>
-          </div>
-        </div>
-      </Modal>
     </div>
   );
 };

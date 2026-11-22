@@ -9,6 +9,8 @@ import EmptyState from '../../components/canteen/EmptyState';
 import MenuSkeleton from '../../components/canteen/MenuSkeleton';
 import VegBadge from '../../components/canteen/VegBadge';
 import Modal from '../../components/Modal';
+import { subscribeToMenuUpdates, broadcastMenuEvent } from '../../utils/orderSync';
+import { useOffice } from '../../context/OfficeContext';
 
 const MENU_TEMPLATE_CSV = [
   'name,price,description,category,is_veg,is_available',
@@ -35,6 +37,7 @@ const AVAILABILITY_TABS = [
   { key: 'all', label: 'All Dishes' },
   { key: 'available', label: 'Available' },
   { key: 'unavailable', label: 'Out of Stock' },
+  { key: 'deleted', label: 'Archived' },
 ];
 
 const getCategory = (item) => {
@@ -51,13 +54,37 @@ const getCategory = (item) => {
   return 'meal';
 };
 
-const MenuForm = ({ editingItem, formData, setFormData, handleSubmit, resetForm }) => (
+const MenuForm = ({
+  editingItem, formData, setFormData, handleSubmit, resetForm,
+  offices, canSwitchOffice, assignedOfficeName,
+}) => (
   <Modal
     onClose={resetForm}
     title={editingItem ? 'Edit Dish Details' : 'Add New Dish to Menu'}
     subtitle={editingItem ? `Updating ${editingItem.name}` : 'Dishes added here are immediately live and visible to diners.'}
   >
     <form onSubmit={handleSubmit} className="space-y-4">
+      {canSwitchOffice ? (
+        <div>
+          <label className="field-label" htmlFor="menu-office">Target Office</label>
+          <select
+            id="menu-office"
+            required
+            value={formData.office_id}
+            onChange={(event) => setFormData({ ...formData, office_id: event.target.value })}
+            className="field-input"
+          >
+            <option value="">Choose an office</option>
+            {offices.map((office) => (
+              <option key={office.id} value={String(office.id)}>{office.name} ({office.code})</option>
+            ))}
+          </select>
+        </div>
+      ) : (
+        <div className="inline-flex max-w-full items-center rounded-lg border border-indigo-100 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-700">
+          Target Office: {editingItem?.office_name || assignedOfficeName}
+        </div>
+      )}
       <div>
         <label className="field-label">Item Name</label>
         <input
@@ -199,7 +226,12 @@ const MenuForm = ({ editingItem, formData, setFormData, handleSubmit, resetForm 
 );
 
 const StaffMenu = () => {
+  const { offices, selectedOfficeId, canSwitchOffice, assignedOfficeName } = useOffice();
+  const initialOfficeId = selectedOfficeId === 'all' ? '' : selectedOfficeId;
   const [menuItems, setMenuItems] = useState([]);
+  const [deletedItems, setDeletedItems] = useState([]);
+  const [loadingDeleted, setLoadingDeleted] = useState(false);
+  const [restoringId, setRestoringId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [editingItem, setEditingItem] = useState(null);
   const [showAddForm, setShowAddForm] = useState(false);
@@ -219,12 +251,15 @@ const StaffMenu = () => {
     category: 'meal',
     is_veg: true,
     food_type: 'veg',
-    is_available: true
+    is_available: true,
+    office_id: initialOfficeId,
   });
+  const [bulkOfficeId, setBulkOfficeId] = useState(initialOfficeId);
 
   const fetchMenu = useCallback(async () => {
     try {
-      const response = await staffAPI.getMenu();
+      const params = selectedOfficeId !== 'all' ? { office_id: selectedOfficeId } : {};
+      const response = await staffAPI.getMenu(params);
       setMenuItems(response.data.results || response.data);
     } catch (error) {
       console.error('Error fetching menu:', error);
@@ -232,10 +267,31 @@ const StaffMenu = () => {
     } finally {
       setLoading(false);
     }
+  }, [selectedOfficeId]);
+
+  const fetchDeletedMenu = useCallback(async () => {
+    setLoadingDeleted(true);
+    try {
+      const response = await staffAPI.getDeletedMenu();
+      setDeletedItems(response.data.results || response.data || []);
+    } catch (error) {
+      console.error('Error fetching deleted menu items:', error);
+    } finally {
+      setLoadingDeleted(false);
+    }
   }, []);
 
   useEffect(() => {
     fetchMenu();
+    fetchDeletedMenu();
+  }, [fetchMenu, fetchDeletedMenu]);
+
+  // Real-time synchronization via WebSocket for menu changes
+  useEffect(() => {
+    const unsubscribe = subscribeToMenuUpdates(() => {
+      fetchMenu();
+    });
+    return unsubscribe;
   }, [fetchMenu]);
 
   const handleExportMenu = async (format = 'xlsx') => {
@@ -245,7 +301,7 @@ const StaffMenu = () => {
         format,
         report_type: 'menu',
       });
-      toast.success(`Kitchen menu exported successfully (${format.toUpperCase()})!`);
+      toast.success(`Office menu exported successfully (${format.toUpperCase()})!`);
     } catch (err) {
       toast.error(err.response?.data?.error || err.message || 'Failed to export menu');
     } finally {
@@ -265,13 +321,25 @@ const StaffMenu = () => {
 
       if (editingItem) {
         await staffAPI.updateMenuItem(editingItem.id, payload);
+        broadcastMenuEvent('menu_item_updated', {
+          ...payload,
+          id: editingItem.id,
+          office_id: payload.office_id ?? editingItem.office_id,
+        });
         setMenuItems(menuItems.map(item =>
           item.id === editingItem.id ? { ...item, ...payload } : item
         ));
         setEditingItem(null);
         toast.success('Menu item updated successfully');
       } else {
+        if (canSwitchOffice) {
+          payload.office_id = selectedOfficeId === 'all' ? formData.office_id : selectedOfficeId;
+        }
         const response = await staffAPI.createMenuItem(payload);
+        broadcastMenuEvent('menu_item_created', {
+          ...response.data,
+          office_id: response.data?.office_id ?? payload.office_id,
+        });
         setMenuItems([response.data, ...menuItems]);
         setShowAddForm(false);
         toast.success('Menu item added successfully');
@@ -293,7 +361,8 @@ const StaffMenu = () => {
       category: getCategory(item),
       is_veg: isVeg,
       food_type: isVeg ? 'veg' : 'non_veg',
-      is_available: item.is_available
+      is_available: item.is_available,
+      office_id: String(item.office_id || ''),
     });
     setShowAddForm(false);
   };
@@ -301,15 +370,36 @@ const StaffMenu = () => {
   const handleDelete = async (id) => {
     if (window.confirm('Are you sure you want to delete this menu item?')) {
       try {
+        const itemToDelete = menuItems.find(item => item.id === id);
         await staffAPI.deleteMenuItem(id);
+        broadcastMenuEvent('menu_item_deleted', { id, office_id: itemToDelete?.office_id });
         setMenuItems(menuItems.filter(item => item.id !== id));
+        if (itemToDelete) {
+          setDeletedItems(prev => [{ ...itemToDelete, is_deleted: true }, ...prev]);
+        }
         toast.success('Menu item deleted');
       } catch (error) {
         console.error('Error deleting menu item:', error);
         toast.error('Failed to delete menu item');
       }
     }
-  }
+  };
+
+  const handleRestore = async (id) => {
+    setRestoringId(id);
+    try {
+      const response = await staffAPI.restoreMenuItem(id);
+      broadcastMenuEvent('menu_item_restored', response.data);
+      setDeletedItems(prev => prev.filter(item => item.id !== id));
+      setMenuItems(prev => [response.data, ...prev.filter(item => item.id !== id)]);
+      toast.success(`"${response.data.name}" restored to menu`);
+    } catch (error) {
+      console.error('Error restoring menu item:', error);
+      toast.error(error.response?.data?.error || error.response?.data?.detail || 'Failed to restore menu item');
+    } finally {
+      setRestoringId(null);
+    }
+  };
 
   const resetForm = () => {
     setFormData({
@@ -319,7 +409,8 @@ const StaffMenu = () => {
       category: 'meal',
       is_veg: true,
       food_type: 'veg',
-      is_available: true
+      is_available: true,
+      office_id: selectedOfficeId === 'all' ? '' : selectedOfficeId,
     });
     setEditingItem(null);
     setShowAddForm(false);
@@ -344,6 +435,12 @@ const StaffMenu = () => {
       };
 
       await staffAPI.updateMenuItem(id, updatePayload);
+      broadcastMenuEvent('menu_item_availability_changed', {
+        id,
+        office_id: itemToUpdate.office_id,
+        price: itemToUpdate.price,
+        is_available: newStatus,
+      });
 
       // Update local state
       setMenuItems(menuItems.map(item =>
@@ -403,6 +500,13 @@ const StaffMenu = () => {
           return staffAPI.updateMenuItem(id, updatePayload);
         })
       );
+      idsToUpdate.forEach((id) => {
+        broadcastMenuEvent('menu_item_availability_changed', {
+          id,
+          office_id: menuItems.find((item) => item.id === id)?.office_id,
+          is_available: markAvailable,
+        });
+      });
       setMenuItems((prev) =>
         prev.map((item) =>
           selectedIds.has(item.id) ? { ...item, is_available: markAvailable } : item
@@ -423,27 +527,31 @@ const StaffMenu = () => {
   );
 
   const counts = useMemo(() => {
-    const cat = { all: menuItems.length, meal: 0, snack: 0, beverage: 0 };
-    const diet = { all: menuItems.length, veg: 0, non_veg: 0 };
-    const avail = { all: menuItems.length, available: 0, unavailable: 0 };
+    const sourceList = viewMode === 'deleted' ? deletedItems : menuItems;
+    const cat = { all: sourceList.length, meal: 0, snack: 0, beverage: 0 };
+    const diet = { all: sourceList.length, veg: 0, non_veg: 0 };
+    const avail = { all: menuItems.length, available: 0, unavailable: 0, deleted: deletedItems.length };
 
-    menuItems.forEach((item) => {
+    sourceList.forEach((item) => {
       const c = getCategory(item);
       cat[c] = (cat[c] || 0) + 1;
 
       const isVeg = item.is_veg ?? (item.food_type !== 'non_veg');
       if (isVeg) diet.veg += 1;
       else diet.non_veg += 1;
+    });
 
+    menuItems.forEach((item) => {
       if (item.is_available) avail.available += 1;
       else avail.unavailable += 1;
     });
 
     return { cat, diet, avail };
-  }, [menuItems]);
+  }, [menuItems, deletedItems, viewMode]);
 
   const visibleItems = useMemo(() => {
-    return menuItems.filter((item) => {
+    const baseItems = viewMode === 'deleted' ? deletedItems : menuItems;
+    return baseItems.filter((item) => {
       // Availability filter
       if (viewMode === 'available' && !item.is_available) return false;
       if (viewMode === 'unavailable' && item.is_available) return false;
@@ -466,7 +574,7 @@ const StaffMenu = () => {
 
       return true;
     });
-  }, [menuItems, viewMode, activeCategory, dietFilter, searchQuery]);
+  }, [menuItems, deletedItems, viewMode, activeCategory, dietFilter, searchQuery]);
 
   const hasActiveFilters = activeCategory !== 'all' || dietFilter !== 'all' || viewMode !== 'all' || searchQuery.trim() !== '';
 
@@ -476,6 +584,8 @@ const StaffMenu = () => {
     setViewMode('all');
     setSearchQuery('');
   };
+
+  const bulkTargetOfficeId = selectedOfficeId === 'all' ? bulkOfficeId : selectedOfficeId;
 
   return (
     <div className="pb-16 space-y-3">
@@ -494,14 +604,17 @@ const StaffMenu = () => {
               <button
                 onClick={() => handleExportMenu('xlsx')}
                 disabled={exporting}
-                title="Download kitchen menu audit log (.xlsx)"
+                title="Download office menu audit log (.xlsx)"
                 className="btn-tactile flex items-center px-2.5 py-1.5 space-x-1 font-semibold text-slate-800 bg-white border rounded-xl border-slate-200 hover:bg-slate-50 shadow-2xs transition-colors text-xs"
               >
                 {exporting ? <Loader2 size={13} className="animate-spin text-cobalt-600" /> : <Download size={13} className="text-cobalt-600" />}
                 <span>Export</span>
               </button>
               <button
-                onClick={() => setShowBulkPanel((prev) => !prev)}
+                onClick={() => {
+                  setBulkOfficeId(selectedOfficeId === 'all' ? '' : selectedOfficeId);
+                  setShowBulkPanel((prev) => !prev);
+                }}
                 className="btn-tactile flex items-center px-2.5 py-1.5 space-x-1 font-semibold text-slate-800 bg-white border rounded-xl border-slate-200 hover:bg-slate-50 shadow-2xs transition-colors text-xs"
               >
                 <Upload size={13} />
@@ -519,20 +632,38 @@ const StaffMenu = () => {
         }
       />
 
-      {showBulkPanel && (
+      {showBulkPanel && canSwitchOffice && selectedOfficeId === 'all' && (
+        <div className="rounded-2xl border border-cobalt-100 bg-cobalt-50/50 p-3">
+          <label htmlFor="bulk-menu-office" className="field-label">Choose the office for this import</label>
+          <select
+            id="bulk-menu-office"
+            value={bulkOfficeId}
+            onChange={(event) => setBulkOfficeId(event.target.value)}
+            className="field-input"
+          >
+            <option value="">Choose an office</option>
+            {offices.map((office) => (
+              <option key={office.id} value={String(office.id)}>{office.name} ({office.code})</option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {showBulkPanel && (selectedOfficeId !== 'all' || bulkOfficeId || !canSwitchOffice) && (
         <BulkUploadPanel
           title="Bulk Upload Menu Items"
           description="Import dishes from a CSV, JSON, Excel (.xlsx) or Console TXT file — or paste rows. Download the XLSX template, fill it in, and upload it. Existing item names are updated; new ones are created."
           templateFilename="VDart_Cafe_Menu_Template.xlsx"
           templateUrl="/VDart_Cafe_Menu_Template.xlsx"
           templateContent={MENU_TEMPLATE_CSV}
-          importFn={staffAPI.bulkImportMenuItems}
-          previewTxtFn={staffAPI.previewTxtImport}
-          confirmTxtFn={staffAPI.confirmTxtImport}
+          importFn={(params) => staffAPI.bulkImportMenuItems({ ...params, office_id: bulkTargetOfficeId })}
+          previewTxtFn={(params) => staffAPI.previewTxtImport({ ...params, office_id: bulkTargetOfficeId })}
+          confirmTxtFn={(items) => staffAPI.confirmTxtImport(items, bulkTargetOfficeId)}
           onImported={(data) => {
             const created = data?.created ?? 0;
             const updated = data?.updated ?? 0;
             toast.success(`Menu imported — ${created} created, ${updated} updated.`);
+            broadcastMenuEvent('menu_items_bulk_imported', { ...data, office_id: bulkTargetOfficeId });
             fetchMenu();
           }}
           onClose={() => setShowBulkPanel(false)}
@@ -546,10 +677,13 @@ const StaffMenu = () => {
           setFormData={setFormData}
           handleSubmit={handleSubmit}
           resetForm={resetForm}
+          offices={offices}
+          canSwitchOffice={canSwitchOffice}
+          assignedOfficeName={assignedOfficeName}
         />
       )}
 
-      {!loading && menuItems.length > 0 && (
+      {!loading && (menuItems.length > 0 || deletedItems.length > 0) && (
         <div className="rounded-2xl border border-slate-200/90 bg-white p-3 shadow-2xs space-y-3">
           {/* Top Row: Category Tabs + Search + Layout Switcher */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -649,7 +783,10 @@ const StaffMenu = () => {
                       <button
                         key={mode.key}
                         type="button"
-                        onClick={() => setViewMode(mode.key)}
+                        onClick={() => {
+                          setViewMode(mode.key);
+                          setSelectedIds(new Set());
+                        }}
                         className={`btn-tactile inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold transition-all cursor-pointer ${active
                             ? 'bg-white text-ink shadow-2xs'
                             : 'text-slate-500 hover:text-ink'
@@ -657,12 +794,13 @@ const StaffMenu = () => {
                       >
                         {mode.key === 'available' && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
                         {mode.key === 'unavailable' && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />}
+                        {mode.key === 'deleted' && <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />}
                         <span>{mode.label}</span>
                         <span
                           className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono-tokens ${active ? 'bg-slate-100 text-slate-700' : 'text-slate-400'
                             }`}
                         >
-                          {counts.avail[mode.key]}
+                          {counts.avail[mode.key] ?? 0}
                         </span>
                       </button>
                     );
@@ -750,7 +888,7 @@ const StaffMenu = () => {
           </div>
 
           {/* Bulk Selection Bar */}
-          {selectedIds.size > 0 && (
+          {selectedIds.size > 0 && viewMode !== 'deleted' && (
             <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-cobalt-200 bg-cobalt-50/90 p-2.5 shadow-2xs animate-in fade-in duration-200">
               <div className="flex items-center gap-2">
                 <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-cobalt-600 text-white font-mono text-xs font-bold">
@@ -793,7 +931,14 @@ const StaffMenu = () => {
 
       {loading ? (
         <MenuSkeleton count={6} />
-      ) : menuItems.length === 0 ? (
+      ) : viewMode === 'deleted' && deletedItems.length === 0 ? (
+        <EmptyState
+          icon={UtensilsCrossed}
+          art="tray"
+          title="No Archived Dishes"
+          hint="Dishes that you delete will appear here, so you can restore them anytime with a single click."
+        />
+      ) : viewMode !== 'deleted' && menuItems.length === 0 ? (
         <EmptyState
           icon={UtensilsCrossed}
           art="tray"
@@ -885,6 +1030,9 @@ const StaffMenu = () => {
                                 {item.description}
                               </p>
                             )}
+                            <span className="mt-1 inline-flex max-w-full items-center rounded-full border border-indigo-100 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                              {item.office_name || (canSwitchOffice ? 'Office not assigned' : assignedOfficeName)}
+                            </span>
                           </div>
                         </div>
                       </td>
@@ -905,53 +1053,82 @@ const StaffMenu = () => {
 
                       {/* Status */}
                       <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                        <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold border ${item.is_available
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                            : 'bg-slate-100 text-slate-600 border-slate-200'
-                          }`}>
-                          <span className={`h-1.5 w-1.5 rounded-full ${item.is_available ? 'bg-emerald-600' : 'bg-slate-400'}`} />
-                          {item.is_available ? 'Available' : 'Unavailable'}
-                        </span>
+                        {viewMode === 'deleted' ? (
+                          <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold border bg-rose-50 text-rose-700 border-rose-200">
+                            <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+                            Archived
+                          </span>
+                        ) : (
+                          <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold border ${item.is_available
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}>
+                            <span className={`h-1.5 w-1.5 rounded-full ${item.is_available ? 'bg-emerald-600' : 'bg-slate-400'}`} />
+                            {item.is_available ? 'Available' : 'Unavailable'}
+                          </span>
+                        )}
                       </td>
 
                       {/* Instant Toggle for Mark */}
                       <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={item.is_available}
-                          onClick={() => toggleAvailability(item.id, item.is_available)}
-                          title={item.is_available ? 'Click to mark Unavailable' : 'Click to mark Available'}
-                          className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-emerald-500/30 ${item.is_available ? 'bg-emerald-600' : 'bg-slate-300'
-                            }`}
-                        >
-                          <span
-                            className={`inline-block h-5 w-5 rounded-full bg-white shadow-md transition-transform duration-200 ${item.is_available ? 'translate-x-6' : 'translate-x-1'
+                        {viewMode === 'deleted' ? (
+                          <span className="text-[11px] font-medium text-slate-400 italic">Archived</span>
+                        ) : (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={item.is_available}
+                            onClick={() => toggleAvailability(item.id, item.is_available)}
+                            title={item.is_available ? 'Click to mark Unavailable' : 'Click to mark Available'}
+                            className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-emerald-500/30 ${item.is_available ? 'bg-emerald-600' : 'bg-slate-300'
                               }`}
-                          />
-                        </button>
+                          >
+                            <span
+                              className={`inline-block h-5 w-5 rounded-full bg-white shadow-md transition-transform duration-200 ${item.is_available ? 'translate-x-6' : 'translate-x-1'
+                                }`}
+                            />
+                          </button>
+                        )}
                       </td>
 
-                      {/* Actions: Edit & Delete */}
+                      {/* Actions: Edit & Delete / Restore */}
                       <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            onClick={() => handleEdit(item)}
-                            className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-cobalt-700 hover:bg-cobalt-50 hover:border-cobalt-300 transition shadow-2xs"
-                            title="Edit dish details"
-                          >
-                            <Edit2 size={12} />
-                            <span>Edit</span>
-                          </button>
-                          <button
-                            onClick={() => handleDelete(item.id)}
-                            className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50 hover:border-rose-300 transition shadow-2xs"
-                            title="Delete dish"
-                          >
-                            <Trash2 size={12} />
-                            <span>Delete</span>
-                          </button>
-                        </div>
+                        {viewMode === 'deleted' ? (
+                          <div className="flex items-center justify-end">
+                            <button
+                              onClick={() => handleRestore(item.id)}
+                              disabled={restoringId === item.id}
+                              className="btn-tactile inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100 transition shadow-2xs disabled:opacity-50"
+                              title="Restore dish to active menu"
+                            >
+                              {restoringId === item.id ? (
+                                <Loader2 size={12} className="animate-spin text-emerald-700" />
+                              ) : (
+                                <RotateCcw size={12} />
+                              )}
+                              <span>Restore</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              onClick={() => handleEdit(item)}
+                              className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-cobalt-700 hover:bg-cobalt-50 hover:border-cobalt-300 transition shadow-2xs"
+                              title="Edit dish details"
+                            >
+                              <Edit2 size={12} />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              onClick={() => handleDelete(item.id)}
+                              className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50 hover:border-rose-300 transition shadow-2xs"
+                              title="Delete dish"
+                            >
+                              <Trash2 size={12} />
+                              <span>Delete</span>
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
@@ -1003,6 +1180,9 @@ const StaffMenu = () => {
                         <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-ink-mute">
                           {CATEGORY_TABS.find((t) => t.key === getCategory(item))?.label || 'Meals'}
                         </span>
+                        <span className="inline-flex max-w-full items-center rounded-md border border-indigo-100 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                          {item.office_name || (canSwitchOffice ? 'Office not assigned' : assignedOfficeName)}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1015,43 +1195,67 @@ const StaffMenu = () => {
                 </div>
 
                 <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5">
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => handleEdit(item)}
-                      className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-cobalt-700 hover:bg-cobalt-50 hover:border-cobalt-300 transition shadow-2xs"
-                    >
-                      <Edit2 size={12} />
-                      <span>Edit</span>
-                    </button>
-                    <button
-                      onClick={() => handleDelete(item.id)}
-                      className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50 hover:border-rose-300 transition shadow-2xs"
-                    >
-                      <Trash2 size={12} />
-                      <span>Delete</span>
-                    </button>
-                  </div>
+                  {viewMode === 'deleted' ? (
+                    <>
+                      <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold border bg-rose-50 text-rose-700 border-rose-200">
+                        <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+                        Archived
+                      </span>
+                      <button
+                        onClick={() => handleRestore(item.id)}
+                        disabled={restoringId === item.id}
+                        className="btn-tactile inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100 transition shadow-2xs disabled:opacity-50"
+                        title="Restore dish to active catalog"
+                      >
+                        {restoringId === item.id ? (
+                          <Loader2 size={13} className="animate-spin text-emerald-700" />
+                        ) : (
+                          <RotateCcw size={13} />
+                        )}
+                        <span>Restore to Menu</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => handleEdit(item)}
+                          className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-cobalt-700 hover:bg-cobalt-50 hover:border-cobalt-300 transition shadow-2xs"
+                        >
+                          <Edit2 size={12} />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          onClick={() => handleDelete(item.id)}
+                          className="btn-tactile inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50 hover:border-rose-300 transition shadow-2xs"
+                        >
+                          <Trash2 size={12} />
+                          <span>Delete</span>
+                        </button>
+                      </div>
 
-                  {/* Mark toggle */}
-                  <div className="flex items-center gap-2">
-                    <span className={`text-xs font-black tracking-tight ${item.is_available ? 'text-emerald-700' : 'text-slate-600'}`}>
-                      {item.is_available ? 'Available' : 'Unavailable'}
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={item.is_available}
-                      onClick={() => toggleAvailability(item.id, item.is_available)}
-                      title={item.is_available ? 'Click to mark Unavailable' : 'Click to mark Available'}
-                      className={`relative inline-flex h-8 w-14 items-center rounded-full transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-emerald-500/30 ${item.is_available ? 'bg-emerald-600' : 'bg-slate-300'
-                        }`}
-                    >
-                      <span
-                        className={`inline-block h-6 w-6 rounded-full bg-white shadow-md transition-transform duration-200 ${item.is_available ? 'translate-x-7' : 'translate-x-1'
-                          }`}
-                      />
-                    </button>
-                  </div>
+                      {/* Mark toggle */}
+                      <div className="flex items-center gap-2">
+                        <span className={`text-xs font-black tracking-tight ${item.is_available ? 'text-emerald-700' : 'text-slate-600'}`}>
+                          {item.is_available ? 'Available' : 'Unavailable'}
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={item.is_available}
+                          onClick={() => toggleAvailability(item.id, item.is_available)}
+                          title={item.is_available ? 'Click to mark Unavailable' : 'Click to mark Available'}
+                          className={`relative inline-flex h-8 w-14 items-center rounded-full transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-emerald-500/30 ${item.is_available ? 'bg-emerald-600' : 'bg-slate-300'
+                            }`}
+                        >
+                          <span
+                            className={`inline-block h-6 w-6 rounded-full bg-white shadow-md transition-transform duration-200 ${item.is_available ? 'translate-x-7' : 'translate-x-1'
+                              }`}
+                          />
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
             );

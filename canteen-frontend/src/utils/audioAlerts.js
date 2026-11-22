@@ -1,12 +1,12 @@
 /**
- * Web Audio API synthesized kitchen notification chime with HTML5 Audio fallback.
+ * Web Audio API synthesized order notification chime with HTML5 Audio fallback.
  * Dual-harmonic acoustic chime: E5 (659.25Hz) + B5 (987.77Hz) with natural exponential decay.
  * 
  * Features:
  * - 100% standalone: zero external mp3/wav files required, zero network dependencies, offline-ready.
  * - Robust unlock engine conforming to modern browser autoplay policies on localhost & production.
  * - Dual playback engines: Web Audio API (primary) + In-memory synthesized WAV Audio element (fallback).
- * - React state subscription for live UI unlock status and kitchen prompt banners.
+ * - React state subscription for live UI unlock status and order prompt banners.
  */
 
 let audioCtx = null;
@@ -201,17 +201,17 @@ if (typeof window !== 'undefined') {
  */
 export const isSoundEnabled = () => {
   if (typeof window === 'undefined') return true;
-  const stored = localStorage.getItem('vdart_kitchen_sound_enabled');
+  const stored = localStorage.getItem('vdart_sound_enabled');
   return stored !== 'false'; // default to true
 };
 
 export const setSoundEnabled = (enabled) => {
   if (typeof window === 'undefined') return;
-  localStorage.setItem('vdart_kitchen_sound_enabled', enabled ? 'true' : 'false');
+  localStorage.setItem('vdart_sound_enabled', enabled ? 'true' : 'false');
 };
 
 /**
- * Play kitchen order notification chime.
+ * Play order notification chime.
  * Utilizes Web Audio API oscillators as primary engine with HTML5 synthesized WAV as fallback.
  * 
  * @param {Object} [options]

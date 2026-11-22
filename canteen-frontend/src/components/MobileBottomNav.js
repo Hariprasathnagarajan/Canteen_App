@@ -1,7 +1,7 @@
 import { memo } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { UtensilsCrossed, ClipboardList, User, LayoutGrid, Users, Coins } from 'lucide-react';
+import { UtensilsCrossed, ClipboardList, User, LayoutGrid, Users, Coins, Wallet, BarChart3, ReceiptText } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useProfileModal } from '../context/ProfileModalContext';
 
@@ -15,6 +15,7 @@ const MobileBottomNav = memo(function MobileBottomNav() {
   const getTabs = () => {
     switch (user.role) {
       case 'employee':
+      case 'intern':
         return [
           { name: 'Menu', path: '/employee/menu', icon: UtensilsCrossed },
           { name: 'Orders', path: '/employee/orders', icon: ClipboardList },
@@ -30,8 +31,9 @@ const MobileBottomNav = memo(function MobileBottomNav() {
         return [
           { name: 'Analytics', path: '/staff-admin/dashboard', icon: LayoutGrid },
           { name: 'Staff', path: '/admin/users', icon: Users },
-          { name: 'Kitchen', path: '/staff/orders', icon: ClipboardList },
+          { name: 'Orders', path: '/staff/orders', icon: ClipboardList },
           { name: 'Menu', path: '/staff/menu', icon: UtensilsCrossed },
+          { name: 'Claims', path: '/claims', icon: ReceiptText },
           { name: 'Profile', action: 'profile', icon: User },
         ];
       case 'staff':
@@ -40,11 +42,29 @@ const MobileBottomNav = memo(function MobileBottomNav() {
           { name: 'Menu', path: '/staff/menu', icon: UtensilsCrossed },
           { name: 'Profile', action: 'profile', icon: User },
         ];
-      case 'admin':
+      case 'super_admin':
         return [
           { name: 'Overview', path: '/admin/dashboard', icon: LayoutGrid },
+          { name: 'Orders', path: '/staff/orders', icon: ClipboardList },
+          { name: 'Menu', path: '/staff/menu', icon: UtensilsCrossed },
+          { name: 'Cafeteria', path: '/staff-admin/dashboard', icon: BarChart3 },
           { name: 'Users', path: '/admin/users', icon: Users },
           { name: 'Tokens', path: '/admin/tokens', icon: Coins },
+          { name: 'Claims', path: '/claims', icon: ReceiptText },
+          { name: 'Finance', path: '/finance/dashboard', icon: Wallet },
+          { name: 'Profile', action: 'profile', icon: User },
+        ];
+      case 'admin':
+        return [
+          { name: 'Tokens', path: '/admin/tokens', icon: Coins },
+          { name: 'Users', path: '/admin/users', icon: Users },
+          { name: 'Claims', path: '/claims', icon: ReceiptText },
+          { name: 'Profile', action: 'profile', icon: User },
+        ];
+      case 'finance':
+        return [
+          { name: 'Finance', path: '/finance/dashboard', icon: LayoutGrid },
+          { name: 'Claims', path: '/claims', icon: ReceiptText },
           { name: 'Profile', action: 'profile', icon: User },
         ];
       default:
@@ -55,6 +75,9 @@ const MobileBottomNav = memo(function MobileBottomNav() {
   const tabs = getTabs();
   if (!tabs.length) return null;
 
+  const dense = tabs.length > 5;
+  const tabWidthClass = dense ? 'min-w-[3.5rem] shrink-0' : 'flex-1';
+
   const isActive = (path) => location.pathname === path || location.pathname.startsWith(path + '/');
 
   return (
@@ -62,7 +85,7 @@ const MobileBottomNav = memo(function MobileBottomNav() {
       aria-label="Mobile navigation"
       className="mobile-bottom-nav fixed bottom-0 inset-x-0 z-40 block lg:hidden border-t border-slate-200 bg-white/95 backdrop-blur-xl shadow-[0_-4px_24px_rgba(15,23,42,0.06)]"
     >
-      <div className="mx-auto flex max-w-md items-center justify-around px-2 pt-1 pb-0.5">
+      <div className="mx-auto flex max-w-md items-center justify-around overflow-x-auto no-scrollbar px-2 pt-1 pb-0.5">
         {tabs.map((tab) => {
           const active = tab.path ? isActive(tab.path) : false;
           const Icon = tab.icon;
@@ -106,7 +129,7 @@ const MobileBottomNav = memo(function MobileBottomNav() {
                 type="button"
                 onClick={openProfile}
                 aria-label="Open profile"
-                className="touch-pill relative flex flex-1 flex-col items-center justify-center py-0.5 text-slate-400 transition-colors duration-200 hover:text-slate-700 active:text-slate-900"
+                className={`touch-pill relative flex ${tabWidthClass} flex-col items-center justify-center py-0.5 text-slate-400 transition-colors duration-200 hover:text-slate-700 active:text-slate-900`}
               >
                 {inner}
               </button>
@@ -117,7 +140,7 @@ const MobileBottomNav = memo(function MobileBottomNav() {
             <Link
               key={tab.path}
               to={tab.path}
-              className={`touch-pill relative flex flex-1 flex-col items-center justify-center py-0.5 transition-colors duration-200 ${
+              className={`touch-pill relative flex ${tabWidthClass} flex-col items-center justify-center py-0.5 transition-colors duration-200 ${
                 active ? 'text-cobalt-700' : 'text-slate-400 hover:text-slate-700 active:text-slate-900'
               }`}
             >

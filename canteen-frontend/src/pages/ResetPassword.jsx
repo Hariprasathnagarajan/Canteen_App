@@ -1,9 +1,11 @@
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate, Link, useSearchParams } from 'react-router-dom';
 import PasswordResetForm from '../components/PasswordResetForm';
 import { ArrowLeft, ShieldCheck, Utensils } from 'lucide-react';
 
 const ResetPassword = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const isLinkFlow = Boolean(searchParams.get('uid') && searchParams.get('token'));
 
   return (
     <div className="min-h-[100dvh] flex items-center justify-center p-4 bg-paper">
@@ -28,8 +30,12 @@ const ResetPassword = () => {
               <ShieldCheck className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-slate-900">Forgot Password</h2>
-              <p className="text-xs text-slate-500">Admin Approval Reset Process</p>
+              <h2 className="text-lg font-bold text-slate-900">
+                {isLinkFlow ? 'Create New Password' : 'Reset Password'}
+              </h2>
+              <p className="text-xs text-slate-500">
+                {isLinkFlow ? 'Secure Token Verification' : 'Admin Approval & Email Portal'}
+              </p>
             </div>
           </div>
 

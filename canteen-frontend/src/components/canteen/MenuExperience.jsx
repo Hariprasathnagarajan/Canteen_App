@@ -14,6 +14,8 @@ import {
   LayoutGrid,
   List,
   CupSoda,
+  Cookie,
+  MapPin,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import MenuCard, { getItemCategory } from './MenuCard';
@@ -21,7 +23,98 @@ import { getFoodLineArt } from './FoodLineIcon';
 import CartDock from './CartDock';
 import MenuSkeleton from './MenuSkeleton';
 import EmptyState from './EmptyState';
-import { broadcastOrderEvent } from '../../utils/orderSync';
+import { broadcastOrderEvent, subscribeToMenuUpdates, subscribeToTokenUpdates } from '../../utils/orderSync';
+
+const DINER_ROLES = ['employee', 'intern', 'guest'];
+
+const CATEGORY_META = [
+  { key: 'meal', label: 'Meals', Icon: UtensilsCrossed },
+  { key: 'snack', label: 'Snacks', Icon: Cookie },
+  { key: 'beverage', label: 'Beverages', Icon: CupSoda },
+];
+
+const toNumber = (value) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+
+const fillPercent = (used, limit) => (limit > 0 ? Math.min(100, Math.max(0, (used / limit) * 100)) : 0);
+
+const readWallet = (user) => {
+  const profile = user?.diner_profile;
+  return {
+    daily_limit: profile?.daily_limit ?? user?.daily_limit ?? 0,
+    tokens_used_today: profile?.tokens_used_today ?? user?.tokens_used_today ?? 0,
+    daily_remaining: profile?.daily_remaining ?? user?.daily_remaining,
+    category_limits: profile?.category_limits ?? user?.category_limits ?? {},
+    category_usage: profile?.category_usage ?? user?.category_usage ?? {},
+    category_remaining: profile?.category_remaining ?? user?.category_remaining ?? {},
+  };
+};
+
+function ShiftLimitMeter({ wallet }) {
+  const dailyLimit = toNumber(wallet.daily_limit);
+  const usedToday = toNumber(wallet.tokens_used_today);
+  const dailyRemaining = wallet.daily_remaining == null
+    ? Math.max(0, dailyLimit - usedToday)
+    : toNumber(wallet.daily_remaining);
+  const categories = CATEGORY_META.map(({ key, label, Icon }) => {
+    const limit = toNumber(wallet.category_limits?.[key]);
+    const used = toNumber(wallet.category_usage?.[key]);
+    const remaining = wallet.category_remaining?.[key] == null
+      ? Math.max(0, limit - used)
+      : toNumber(wallet.category_remaining[key]);
+    return { key, label, Icon, limit, used, remaining };
+  }).filter((c) => c.limit > 0 || c.used > 0 || c.remaining > 0);
+
+  if (dailyLimit <= 0 && categories.length === 0) return null;
+
+  return (
+    <div className="rounded-2xl border border-slate-200/80 bg-white p-3 shadow-2xs">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <Hourglass className="h-3.5 w-3.5 text-cobalt-600" strokeWidth={2} />
+          <span className="text-[10px] font-bold uppercase tracking-wider text-ink-mute">Shift Limit</span>
+        </div>
+        {dailyLimit > 0 ? (
+          <span className="font-mono-tokens text-[11px] font-bold text-ink">
+            {usedToday} / {dailyLimit} tk
+          </span>
+        ) : (
+          <span className="text-[11px] font-semibold text-ink-mute">No daily limit set</span>
+        )}
+      </div>
+      {dailyLimit > 0 && (
+        <>
+          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-slate-100">
+            <div
+              className="h-full rounded-full bg-cobalt-600 transition-all"
+              style={{ width: `${fillPercent(usedToday, dailyLimit)}%` }}
+            />
+          </div>
+          <p className="mt-1 text-[10px] font-semibold text-ink-mute">
+            {dailyRemaining} tk remaining this shift
+          </p>
+        </>
+      )}
+      {categories.length > 0 && (
+        <div className="mt-2 grid grid-cols-3 gap-1.5 border-t border-slate-100 pt-2">
+          {categories.map(({ key, label, Icon, limit, remaining }) => (
+            <div key={key} className="rounded-xl bg-slate-50 px-2 py-1.5">
+              <div className="flex items-center gap-1 text-[10px] font-bold text-ink-mute">
+                <Icon className="h-3 w-3 shrink-0 text-cobalt-600" strokeWidth={2} />
+                <span className="truncate">{label}</span>
+              </div>
+              <p className="mt-0.5 font-mono-tokens text-[11px] font-bold text-ink">
+                {limit > 0 ? `${remaining}/${limit}` : remaining}
+              </p>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function MenuExperience({ api, serviceNote }) {
   const navigate = useNavigate();
@@ -34,6 +127,13 @@ export default function MenuExperience({ api, serviceNote }) {
   const [placedOrderInfo, setPlacedOrderInfo] = useState(null);
   const [message, setMessage] = useState({ text: '', type: '' });
   const { user, updateUser } = useAuth();
+  const isDiner = DINER_ROLES.includes(user?.role);
+  const canOrder = isDiner;
+  const wallet = useMemo(() => readWallet(user), [user]);
+  const dinerOfficeId = user?.office_id ?? user?.diner_profile?.office_id;
+  const campusName = user?.office_name || user?.diner_profile?.office_name;
+  const hasAssignedOffice = Boolean(user?.office_id || user?.office);
+  const hideCategoryTabs = ['employee', 'intern'].includes(user?.role);
   const searchInputRef = useRef(null);
   const msgTimer = useRef(null);
 
@@ -61,7 +161,10 @@ export default function MenuExperience({ api, serviceNote }) {
         const items = Array.isArray(menuRes.data.results)
           ? menuRes.data.results
           : (Array.isArray(menuRes.data) ? menuRes.data : []);
-        setMenuItems(items);
+        const scopedItems = dinerOfficeId
+          ? items.filter((item) => item.office_id == null || String(item.office_id) === String(dinerOfficeId))
+          : items;
+        setMenuItems(scopedItems);
       }
       if (userRes?.data && updateUser) updateUser(userRes.data);
     } catch (err) {
@@ -69,7 +172,7 @@ export default function MenuExperience({ api, serviceNote }) {
     } finally {
       if (isInitial) setLoading(false);
     }
-  }, [api, updateUser, showMessage]);
+  }, [api, updateUser, showMessage, dinerOfficeId]);
 
   useEffect(() => {
     loadData(true);
@@ -77,8 +180,28 @@ export default function MenuExperience({ api, serviceNote }) {
     return () => clearInterval(id);
   }, [loadData]);
 
+  // Real-time synchronization via WebSocket for Menu updates & Token updates
+  useEffect(() => {
+    const unsubMenu = subscribeToMenuUpdates(() => {
+      loadData(false);
+    });
+    const unsubToken = subscribeToTokenUpdates(() => {
+      loadData(false);
+    });
+    return () => {
+      unsubMenu();
+      unsubToken();
+    };
+  }, [loadData]);
+
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [dietFilter, setDietFilter] = useState('all');
+
+  useEffect(() => {
+    if (hideCategoryTabs && categoryFilter !== 'all') {
+      setCategoryFilter('all');
+    }
+  }, [hideCategoryTabs, categoryFilter]);
 
   // Dynamically compute category tabs from the actual dishes available on the menu
   const categoryTabs = useMemo(() => {
@@ -150,10 +273,18 @@ export default function MenuExperience({ api, serviceNote }) {
   const qtyOf = (id) => cart.find((c) => c.menu_item_id === id)?.quantity || 0;
   const total = cart.reduce((s, c) => s + c.price * c.quantity, 0);
   const count = cart.reduce((s, c) => s + c.quantity, 0);
-  const balance = user?.tokens ?? 0;
-  const insufficient = total > balance;
+  const balance = user?.diner_profile?.monthly_tokens ?? user?.monthly_tokens ?? user?.tokens ?? 0;
+  const insufficient = canOrder && total > balance;
+
+  const denyOrder = useCallback(() => {
+    showMessage('403 Forbidden — only diner accounts (employee, intern, guest) can place orders.', 'error');
+  }, [showMessage]);
 
   const placeOrder = async () => {
+    if (!canOrder) {
+      denyOrder();
+      return;
+    }
     if (!cart.length || insufficient) {
       if (insufficient) showMessage('Insufficient tokens balance.', 'error');
       return;
@@ -182,6 +313,10 @@ export default function MenuExperience({ api, serviceNote }) {
         showMessage('Order placed successfully!', 'success');
       } else throw new Error('Failed to place order');
     } catch (err) {
+      if (err.response?.status === 403) {
+        showMessage('403 Forbidden — you do not have permission to place orders.', 'error');
+        return;
+      }
       showMessage(err.response?.data?.error || err.response?.data?.message || 'Could not place order.', 'error');
     } finally {
       setPlacing(false);
@@ -210,12 +345,39 @@ export default function MenuExperience({ api, serviceNote }) {
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <span className="font-mono-tokens text-xs font-bold text-cobalt-800 bg-cobalt-50 px-2 py-1 rounded-lg border border-cobalt-200">
-            {balance} tk
-          </span>
-        </div>
+        {isDiner && (
+          <div className="flex items-center gap-2">
+            <div className="flex flex-col items-end text-right">
+              <span className="text-[10px] font-bold text-ink-mute uppercase tracking-wider">Balance</span>
+              <span className="font-mono-tokens text-xs font-bold text-cobalt-800 bg-cobalt-50 px-2.5 py-1 rounded-lg border border-cobalt-200">
+                {balance} tk
+              </span>
+            </div>
+          </div>
+        )}
       </div>
+
+      {!isDiner && (
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold leading-relaxed text-red-800">
+          403 Forbidden — orders are available to diner accounts only (employee, intern, guest). Your role ({user?.role}) has read-only access to the menu.
+        </div>
+      )}
+
+      {isDiner && (
+        <>
+          {hasAssignedOffice ? (
+            <div className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-cobalt-100 bg-cobalt-50 px-3 py-1.5 text-[11px] font-semibold text-cobalt-800">
+              <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">Ordering from: {campusName || 'Your assigned campus'}</span>
+            </div>
+          ) : (
+            <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
+              Your profile is not assigned to an office yet. Please ask an administrator to assign your dining location before placing an order.
+            </div>
+          )}
+          <ShiftLimitMeter wallet={wallet} />
+        </>
+      )}
 
       {/* Compact Search Bar */}
       <div className="flex items-center gap-2">
@@ -243,7 +405,8 @@ export default function MenuExperience({ api, serviceNote }) {
         </span>
       </div>
 
-      {/* Category Tabs: dynamically derived from actual menu dishes (Meals, Snacks, Beverages, etc.) */}
+      {/* Category Tabs: hidden for employees so the full menu reads as one list */}
+      {!hideCategoryTabs && (
       <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
         {categoryTabs.map((tab) => {
           const active = categoryFilter === tab.key;
@@ -270,6 +433,7 @@ export default function MenuExperience({ api, serviceNote }) {
           );
         })}
       </div>
+      )}
 
       {/* Diet Filters & View Mode Switcher */}
       <div className="flex items-center justify-between gap-2 overflow-x-auto pb-0.5">
@@ -414,7 +578,16 @@ export default function MenuExperience({ api, serviceNote }) {
       </AnimatePresence>
 
       {/* Compact Floating Cart Dock */}
-      <CartDock count={count} total={total} balance={balance} placing={placing} insufficient={insufficient} onOrder={placeOrder} />
+      <CartDock
+        count={count}
+        total={total}
+        balance={balance}
+        placing={placing}
+        insufficient={insufficient}
+        canOrder={canOrder}
+        onOrder={placeOrder}
+        onDenied={denyOrder}
+      />
 
       {/* Order Placement Success Dialog */}
       <AnimatePresence>

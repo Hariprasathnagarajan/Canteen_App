@@ -1,219 +1,231 @@
 import axios from 'axios';
-import { getCSRFToken as getCSRFTokenFromCookie, ensureCSRFCookie, refreshCSRFToken, CSRF_COOKIE_NAME } from './cookies';
+import { resolveApiBaseUrl } from './apiConfig';
 
-// Determine and normalize API_BASE_URL safely
-const resolveApiBaseUrl = () => {
-  let url = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL)
-    || (typeof process !== 'undefined' && process.env?.REACT_APP_API_URL)
-    || 'https://canteen-app-l261.onrender.com/api';
+const configuredApiUrl = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL)
+  || (typeof process !== 'undefined' && process.env?.REACT_APP_API_URL)
+  || '';
+const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+export const API_BASE_URL = resolveApiBaseUrl({ hostname, configuredUrl: configuredApiUrl });
 
-  // If running on Netlify and url is relative /api or missing, direct to Render production backend
-  if (typeof window !== 'undefined' && window.location.hostname.includes('netlify.app')) {
-    if (!url || url === '/api' || !url.startsWith('http')) {
-      url = 'https://canteen-app-l261.onrender.com/api';
-    }
+// Token management in memory + storage
+let inMemoryAccessToken = null;
+
+export const getAccessToken = () => {
+  if (inMemoryAccessToken) return inMemoryAccessToken;
+  try {
+    return localStorage.getItem('vcafe_access_token');
+  } catch {
+    return null;
   }
-
-  // Remove trailing slashes
-  url = url.trim().replace(/\/+$/, '');
-
-  // Ensure /api suffix is present on absolute HTTP URLs
-  if (url.startsWith('http') && !url.endsWith('/api')) {
-    url = `${url}/api`;
-  }
-
-  return url;
 };
 
-export const API_BASE_URL = resolveApiBaseUrl();
+export const setAccessToken = (token) => {
+  inMemoryAccessToken = token;
+  try {
+    if (token) {
+      localStorage.setItem('vcafe_access_token', token);
+    } else {
+      localStorage.removeItem('vcafe_access_token');
+    }
+  } catch (e) {}
+};
+
+export const getRefreshToken = () => {
+  try {
+    return localStorage.getItem('vcafe_refresh_token');
+  } catch {
+    return null;
+  }
+};
+
+export const setRefreshToken = (token) => {
+  try {
+    if (token) {
+      localStorage.setItem('vcafe_refresh_token', token);
+    } else {
+      localStorage.removeItem('vcafe_refresh_token');
+    }
+  } catch (e) {}
+};
+
+export const clearAuthTokens = () => {
+  inMemoryAccessToken = null;
+  try {
+    localStorage.removeItem('vcafe_access_token');
+    localStorage.removeItem('vcafe_refresh_token');
+    localStorage.removeItem('user');
+  } catch (e) {}
+};
 
 // Initialize API instance
 export const api = axios.create({
   baseURL: API_BASE_URL,
-  withCredentials: true,
-    xsrfCookieName: CSRF_COOKIE_NAME,
-  xsrfHeaderName: 'X-CSRFToken',
   headers: {
+    'Content-Type': 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
   },
 });
 
-// Track if we're initializing to prevent multiple simultaneous initializations
-let isInitializing = false;
+// Stubs for backwards-compatibility
+export const ensureCSRFToken = async () => null;
+export const initializeAPI = async () => null;
 
-// Ensure we have a CSRF token
-export const ensureCSRFToken = async () => {
-  if (isInitializing) {
-    // If we're already initializing, wait for it to complete
-    return new Promise((resolve) => {
-      const checkInitialized = () => {
-        if (!isInitializing) {
-          resolve(getCSRFTokenFromCookie());
-        } else {
-          setTimeout(checkInitialized, 100);
-        }
-      };
-      checkInitialized();
-    });
-  }
-
-  isInitializing = true;
-  
-  try {
-    const token = await ensureCSRFCookie(api);
-    isInitializing = false;
-    return token;
-  } catch (error) {
-    console.error('Failed to ensure CSRF token:', error);
-    isInitializing = false;
-    throw error;
-  }
-};
-
-// Initialize the API with CSRF token
-export const initializeAPI = async () => {
-  try {
-    const token = await ensureCSRFToken();
-    return token;
-  } catch (error) {
-    console.error('Failed to initialize API:', error);
-    throw error;
-  }
-};
-
-// Call initialize on import
-initializeAPI().catch(console.error);
-
-// Request interceptor to handle CSRF tokens
+// Request interceptor: Attach JWT Bearer token
 api.interceptors.request.use(
-  async (config) => {
-    // Skip for requests that don't need CSRF
-    if (['get', 'head', 'options'].includes(config.method?.toLowerCase())) {
-      return config;
+  (config) => {
+    const token = getAccessToken();
+    if (token) {
+      config.headers['Authorization'] = `Bearer ${token}`;
     }
-
     try {
-      // Ensure we have a valid CSRF token
-      const token = getCSRFTokenFromCookie() || await ensureCSRFToken();
-      if (token) {
-        config.headers['X-CSRFToken'] = token;
+      let isSuperAdmin = false;
+      const storedUser = localStorage.getItem('user');
+      if (storedUser) {
+        try {
+          const parsed = JSON.parse(storedUser);
+          if (parsed?.role === 'super_admin' || parsed?.is_superuser) {
+            isSuperAdmin = true;
+          }
+        } catch {}
+      }
+      const selectedOfficeId = sessionStorage.getItem('vcafe_selected_office_id');
+      if (!isSuperAdmin && selectedOfficeId && selectedOfficeId !== 'all') {
+        config.params = { ...(config.params || {}), office_id: selectedOfficeId };
       }
     } catch (error) {
-      console.warn('CSRF token not available, continuing with request', error);
+      console.error('Could not read the selected office context.', error);
     }
-
-    // Ensure credentials are included
-    config.withCredentials = true;
-    
-    // Add necessary headers
-    config.headers['X-Requested-With'] = 'XMLHttpRequest';
-    
+    if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
+      delete config.headers['Content-Type'];
+    }
     return config;
   },
-  (error) => {
-    console.error('Request interceptor error:', error);
-    return Promise.reject(error);
-  }
+  (error) => Promise.reject(error)
 );
 
-// Detect a CSRF-validation failure (Django returns 403, DRF can surface 400).
-const isCSRFError = (err) => {
-  const status = err.response?.status;
-  if (status !== 403 && status !== 400) return false;
-  const blob = JSON.stringify(err.response?.data || '').toLowerCase();
-  return blob.includes('csrf');
+// Response interceptor: Automatic 401 token refresh queue
+let isRefreshing = false;
+let failedQueue = [];
+
+const processQueue = (error, token = null) => {
+  failedQueue.forEach((prom) => {
+    if (error) {
+      prom.reject(error);
+    } else {
+      prom.resolve(token);
+    }
+  });
+  failedQueue = [];
 };
 
-// Response interceptor — unified handler for CSRF refresh and session expiry
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config;
 
-    // Handle a CSRF failure: force-refresh the token once, then retry.
-    // (Forced refresh — ensureCSRFToken would short-circuit on the same stale token.)
-    if (isCSRFError(error) && originalRequest && !originalRequest._csrfRetry) {
-      originalRequest._csrfRetry = true;
-      try {
-        await refreshCSRFToken(api);
-        return api(originalRequest);
-      } catch (refreshError) {
-        console.error('Failed to refresh CSRF token:', refreshError);
-        if (window.location.pathname !== '/login') {
-          const hadSession = !!localStorage.getItem('user');
-          localStorage.removeItem('user');
-          window.location.href = hadSession ? '/login?reason=expired' : '/login';
-        }
-      }
+    if (!originalRequest || error.response?.status !== 401 || originalRequest._retry) {
+      return Promise.reject(error);
     }
 
-    // Handle 401 Unauthorized — clear stored user and redirect to login
-    if (error.response?.status === 401) {
-      const isLoginAttempt = originalRequest?.url?.includes('/login/');
-      const hadSession = !!localStorage.getItem('user');
-      localStorage.removeItem('user');
-      if (!isLoginAttempt && !window.location.pathname.includes('/login')) {
-        window.location.href = hadSession ? '/login?reason=expired' : '/login';
-      }
+    const url = originalRequest.url || '';
+    if (url.includes('/auth/token/') || url.includes('/auth/logout/')) {
+      return Promise.reject(error);
     }
 
-    return Promise.reject(error);
+    if (isRefreshing) {
+      return new Promise((resolve, reject) => {
+        failedQueue.push({ resolve, reject });
+      })
+        .then((token) => {
+          originalRequest.headers['Authorization'] = `Bearer ${token}`;
+          return api(originalRequest);
+        })
+        .catch((err) => Promise.reject(err));
+    }
+
+    originalRequest._retry = true;
+    isRefreshing = true;
+
+    const currentRefreshToken = getRefreshToken();
+    if (!currentRefreshToken) {
+      isRefreshing = false;
+      clearAuthTokens();
+      return Promise.reject(error);
+    }
+
+    try {
+      const response = await axios.post(`${API_BASE_URL}/auth/token/refresh/`, {
+        refresh: currentRefreshToken,
+      });
+
+      const newAccessToken = response.data?.access;
+      if (!newAccessToken) {
+        throw new Error('No access token returned by refresh');
+      }
+
+      setAccessToken(newAccessToken);
+      if (response.data?.refresh) {
+        setRefreshToken(response.data.refresh);
+      }
+
+      api.defaults.headers.common['Authorization'] = `Bearer ${newAccessToken}`;
+      originalRequest.headers['Authorization'] = `Bearer ${newAccessToken}`;
+
+      processQueue(null, newAccessToken);
+      return api(originalRequest);
+    } catch (refreshError) {
+      processQueue(refreshError, null);
+      clearAuthTokens();
+      return Promise.reject(refreshError);
+    } finally {
+      isRefreshing = false;
+    }
   }
 );
 
 
-// CSRF fetcher
-export const fetchCSRFToken = () => api.get('/csrf/');
+// CSRF fetcher stub
+export const fetchCSRFToken = () => Promise.resolve({ data: { csrftoken: '' } });
 
 // Auth API
 export const authAPI = {
-  login: (credentials) => api.post('/login/', credentials, {
-    withCredentials: true,
-    headers: {
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-  }),
-  
-  logout: () => {
-    // Create a separate axios instance for logout to avoid circular dependencies
-    const logoutApi = axios.create({
-      baseURL: API_BASE_URL,
-      withCredentials: true,
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-    });
-    
-    // Add CSRF token to the request
-    const csrfToken = getCSRFTokenFromCookie();
-    if (csrfToken) {
-      logoutApi.defaults.headers.common['X-CSRFToken'] = csrfToken;
+  login: async (credentials) => {
+    const response = await api.post('/auth/token/', credentials);
+    if (response.data?.access) {
+      setAccessToken(response.data.access);
     }
-    
-    return logoutApi.post('/logout/');
+    if (response.data?.refresh) {
+      setRefreshToken(response.data.refresh);
+    }
+    return response;
   },
-  
-  getProfile: () => api.get('/profile/'),
-  
-  updatePassword: (passwordData) => api.post('/update_password/', passwordData, {
-    withCredentials: true,
-    headers: {
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-  }),
-  
-  resetPassword: (resetData) => api.post('/password_reset/', resetData, {
-    headers: {
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-  }),
 
-  requestPasswordReset: (requestData) => api.post('/password_reset/request/', requestData, {
-    headers: {
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-  }),
+  refreshToken: (refresh) => api.post('/auth/token/refresh/', { refresh }),
+
+  logout: async () => {
+    const refreshToken = getRefreshToken();
+    try {
+      if (refreshToken) {
+        await api.post('/auth/logout/', { refresh: refreshToken });
+      }
+    } catch (err) {
+      console.warn('Logout error:', err);
+    } finally {
+      clearAuthTokens();
+    }
+  },
+
+  getProfile: () => api.get('/profile/'),
+
+  updatePassword: (passwordData) => api.post('/update_password/', passwordData),
+
+  resetPassword: (resetData) => api.post('/password_reset/', resetData),
+
+  requestPasswordReset: (requestData) => api.post('/password_reset/request/', requestData),
+
+  sendPasswordResetLink: (data) => api.post('/password_reset/send_link/', data),
+
+  confirmPasswordResetLink: (data) => api.post('/password_reset/confirm/', data),
 };
 
 // Employee API
@@ -249,21 +261,29 @@ const buildBulkPayload = ({ file = null, text = '', format = '' }) => {
 
 // Staff API
 export const staffAPI = {
-  getMenu: () => api.get('/staff/menu/'),
+  getMenu: (params = {}) => api.get('/staff/menu/', { params }),
+  getDeletedMenu: () => api.get('/staff/menu/', { params: { status: 'deleted' } }),
   createMenuItem: (data) => api.post('/staff/menu/', data),
   updateMenuItem: (id, data) => api.put(`/staff/menu/${id}/`, data),
   deleteMenuItem: (id) => api.delete(`/staff/menu/${id}/`),
-  bulkImportMenuItems: async ({ file = null, text = '', format = '' } = {}) => {
-    const response = await api.post('/staff/menu/bulk-import/', buildBulkPayload({ file, text, format }));
+  restoreMenuItem: (id) => api.post(`/staff/menu/${id}/restore/`),
+  bulkImportMenuItems: async ({ file = null, text = '', format = '', office_id } = {}) => {
+    const response = await api.post('/staff/menu/bulk-import/', buildBulkPayload({ file, text, format }), {
+      params: office_id ? { office_id } : undefined,
+    });
     return response;
   },
-  previewTxtImport: async ({ file = null, text = '' } = {}) => {
+  previewTxtImport: async ({ file = null, text = '', office_id } = {}) => {
     const payload = file ? (() => { const fd = new FormData(); fd.append('file', file); return fd; })() : { text };
-    const response = await api.post('/staff/menu/preview-txt-import/', payload);
+    const response = await api.post('/staff/menu/preview-txt-import/', payload, {
+      params: office_id ? { office_id } : undefined,
+    });
     return response;
   },
-  confirmTxtImport: async (items) => {
-    const response = await api.post('/staff/menu/confirm-txt-import/', { items });
+  confirmTxtImport: async (items, office_id) => {
+    const response = await api.post('/staff/menu/confirm-txt-import/', { items }, {
+      params: office_id ? { office_id } : undefined,
+    });
     return response;
   },
   getOrders: (params = '') => {
@@ -287,7 +307,9 @@ export const staffAPI = {
 
 // Admin API
 export const adminAPI = {
-  // Office & Kitchen Management
+  getFilterOptions: () => api.get('/admin/users/filter-options/'),
+
+  // Office Management
   getOffices: async (params = {}) => {
     return await api.get('/admin/offices/', { params });
   },
@@ -300,8 +322,27 @@ export const adminAPI = {
   deleteOffice: async (id) => {
     return await api.delete(`/admin/offices/${id}/`);
   },
-  getKitchens: async (params = {}) => {
-    return await api.get('/admin/kitchens/', { params });
+
+  // Entity Management
+  getEntities: async (params = {}) => {
+    return await api.get('/admin/entities/', { params });
+  },
+  createEntity: async (data) => {
+    return await api.post('/admin/entities/', data);
+  },
+  updateEntity: async (id, data) => {
+    return await api.patch(`/admin/entities/${id}/`, data);
+  },
+  deleteEntity: async (id) => {
+    return await api.delete(`/admin/entities/${id}/`);
+  },
+  assignEntityTokens: async (entity, shift, tokens, notes = '') => {
+    try {
+      return await api.post('/admin/tokens/assign-entity/', { entity, shift, tokens, notes });
+    } catch (error) {
+      console.error('[API] Error in assignEntityTokens:', error.response?.data || error.message);
+      throw error;
+    }
   },
 
   // User Management
@@ -309,6 +350,19 @@ export const adminAPI = {
     const response = await api.get('/admin/users/');
     return response;
   },
+
+  getOperationsUsers: (params = {}) => api.get('/admin/staff-users/', { params }),
+  createOperationsUser: (data) => api.post('/admin/staff-users/', data),
+  updateOperationsUser: (userId, data) => api.patch(`/admin/staff-users/${userId}/`, data),
+  deleteOperationsUser: (userId) => api.delete(`/admin/staff-users/${userId}/`),
+  assignStaffOffice: (userId, data) => api.patch(`/admin/staff-users/${userId}/assign-office/`, data),
+
+  getDiners: (params = {}) => api.get('/admin/diners/', { params }),
+  createDiner: (data) => api.post('/admin/diners/', data),
+  updateDiner: (dinerId, data) => api.patch(`/admin/diners/${dinerId}/`, data),
+  deleteDiner: (dinerId) => api.delete(`/admin/diners/${dinerId}/`),
+  bulkUpdateDiners: (dinerIds, changes) => api.patch('/admin/diners/bulk-update/', { diner_ids: dinerIds, ...changes }),
+  assignDinerOffice: (dinerId, data) => api.patch(`/admin/diners/${dinerId}/assign-office/`, data),
   
   createUser: async (userData) => {
     const response = await api.post('/admin/users/', userData);
@@ -340,6 +394,11 @@ export const adminAPI = {
     return response;
   },
 
+  toggleDefaultPassword: async (userId, data = {}) => {
+    const response = await api.post(`/admin/users/${userId}/toggle-default-password/`, data);
+    return response;
+  },
+
   getPasswordResetRequests: async () => {
     const response = await api.get('/admin/password-resets/');
     return response;
@@ -355,7 +414,25 @@ export const adminAPI = {
     return response;
   },
   
-  // Token Management
+  // Unified Monthly Allocation Batch Timeline APIs
+  getTokenWorkspace: () => api.get('/admin/tokens/workspace/'),
+  updateTokenPolicies: (data) => api.patch('/admin/tokens/policies/', data),
+  initializeNextTokenBatch: () => api.post('/admin/tokens/workspace/initialize/'),
+  getBatchTimeline: () => api.get('/admin/tokens/batch-timeline/'),
+  updateBatchTimelineSchedule: (data) => api.patch('/admin/tokens/batch-timeline/schedule/', data),
+
+  // Token Management & Matrix Allocation Presets
+  getTokenScheduleConfig: () => api.get('/admin/tokens/schedule-config/'),
+  updateTokenScheduleConfig: (data) => api.patch('/admin/tokens/schedule-config/', data),
+  getTokenPresets: () => api.get('/admin/token-presets/'),
+  createTokenPreset: (data) => api.post('/admin/token-presets/', data),
+  updateTokenPreset: (id, data) => api.patch(`/admin/token-presets/${id}/`, data),
+  deleteTokenPreset: (id) => api.delete(`/admin/token-presets/${id}/`),
+  simulateTokenPresets: (data = {}) => api.post('/admin/token-presets/simulate/', data),
+  getTokenPresetsSummary: () => api.get('/admin/token-presets/summary/'),
+  getMonthlySchedules: () => api.get('/admin/monthly-schedules/'),
+  getCurrentMonthlySchedule: () => api.get('/admin/monthly-schedules/current/'),
+  toggleFreezeSchedule: (id) => api.post(`/admin/monthly-schedules/${id}/toggle-freeze/`),
 
   assignTokens: async (shift, tokens = null) => {
     const endpoint = '/admin/tokens/assign/';
@@ -415,6 +492,15 @@ export const adminAPI = {
     }
   },
 
+  scheduleNextTokenAllocation: async (data = {}) => {
+    try {
+      return await api.post('/admin/tokens/schedule-next-allocation/', data);
+    } catch (error) {
+      console.error('[API] Error in scheduleNextTokenAllocation:', error.response?.data || error.message);
+      throw error;
+    }
+  },
+
   approveTokenReset: async (data = {}) => {
     try {
       return await api.post('/admin/tokens/approve-reset/', data);
@@ -451,9 +537,75 @@ export const adminAPI = {
     }
   },
 
+  // Token Allocation Timeline APIs
+  getTimeline: async (params = {}) => {
+    try {
+      return await api.get('/admin/tokens/timeline/', { params });
+    } catch (error) {
+      console.error('[API] Error in getTimeline:', error.response?.data || error.message);
+      throw error;
+    }
+  },
+
+  createTimelineAllocation: async (data = {}) => {
+    try {
+      return await api.post('/admin/tokens/timeline/', data);
+    } catch (error) {
+      console.error('[API] Error in createTimelineAllocation:', error.response?.data || error.message);
+      throw error;
+    }
+  },
+
+  getTimelineAllocation: async (id) => {
+    try {
+      return await api.get(`/admin/tokens/timeline/${id}/`);
+    } catch (error) {
+      console.error(`[API] Error in getTimelineAllocation for ${id}:`, error.response?.data || error.message);
+      throw error;
+    }
+  },
+
+  updateTimelineAllocation: async (id, data = {}) => {
+    try {
+      return await api.put(`/admin/tokens/timeline/${id}/`, data);
+    } catch (error) {
+      console.error(`[API] Error in updateTimelineAllocation for ${id}:`, error.response?.data || error.message);
+      throw error;
+    }
+  },
+
+  cancelTimelineAllocation: async (id, data = {}) => {
+    try {
+      return await api.post(`/admin/tokens/timeline/${id}/cancel/`, data);
+    } catch (error) {
+      console.error(`[API] Error in cancelTimelineAllocation for ${id}:`, error.response?.data || error.message);
+      throw error;
+    }
+  },
+
   bulkImportUsers: async ({ file = null, text = '', format = '' } = {}) => {
     const response = await api.post('/admin/users/bulk-import/', buildBulkPayload({ file, text, format }));
     return response;
+  },
+
+  bulkUpdateUsers: async (userIds, changes) => {
+    const response = await api.post('/admin/users/bulk-update/', { user_ids: userIds, changes });
+    return response;
+  },
+
+  // Token Top-Up & Allocation Reports
+  topUpUserTokens: async (userId, data) => {
+    return await api.post(`/admin/tokens/users/${userId}/top-up/`, data);
+  },
+  topUpDinerTokens: (dinerId, data) => api.post(`/admin/tokens/diners/${dinerId}/top-up/`, data),
+  getTokenAllocationReport: async (params = {}) => {
+    return await api.get('/admin/tokens/report/', { params });
+  },
+  downloadTokenAllocationReportCSV: async (month, officeId = '') => {
+    return await api.get('/admin/tokens/report/', {
+      params: { month, office_id: officeId || undefined, format: 'csv' },
+      responseType: 'blob',
+    });
   },
 
   // Settings
@@ -510,14 +662,21 @@ export const staffAdminAPI = {
   },
 };
 
-// Financial Ledger & Billing API
+export const claimsAPI = {
+  list: (params = {}) => api.get('/claims/', { params }),
+  create: (formData) => api.post('/claims/', formData),
+  review: (id, payload) => api.patch(`/claims/${id}/review/`, payload),
+  reviewPost: (id, payload) => api.post(`/claims/${id}/review/`, payload),
+  disburse: (id, payload) => api.post(`/claims/${id}/disburse/`, payload),
+  markPaid: (id, payload) => api.patch(`/claims/${id}/mark-paid/`, payload),
+};
+
+// Financial Transactions History API (read-only ledger for the finance team)
 export const financeAPI = {
   getTransactions: (params = {}) => api.get('/finance/transactions/', { params }),
-  createTransaction: (data) => api.post('/finance/transactions/', data),
   getSummary: () => api.get('/finance/transactions/summary/'),
-  getBills: () => api.get('/finance/company-bills/'),
-  generateBill: (data) => api.post('/finance/company-bills/generate/', data),
-  recordPayment: (billId, data) => api.post(`/finance/company-bills/${billId}/record-payment/`, data),
+  getOverview: (params = {}) => api.get('/finance/overview/', { params }),
+  getActivities: (params = {}) => api.get('/finance/activities/', { params }),
 };
 
 // Corporate Audit Reporting API
@@ -582,6 +741,8 @@ export const reportsAPI = {
     let prefix = 'VDart_Monthly_Report';
     if (report_type === 'transactions') prefix = 'VDart_Total_Transactions';
     if (report_type === 'allocations') prefix = 'VDart_Token_Allocations';
+    if (report_type === 'financial_ledger') prefix = 'VDart_Financial_Ledger';
+    if (report_type === 'all') prefix = 'VDart_Comprehensive_Audit';
 
     const rangeSuffix = start_date && end_date
       ? `${start_date}_to_${end_date}`

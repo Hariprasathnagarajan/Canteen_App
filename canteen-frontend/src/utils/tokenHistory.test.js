@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { normalizeHistoryCycle } from './tokenHistory';
 
 const backendCycle = {
-  id: 'cycle-20261020',
-  billing_cycle: '20 Oct 2026 – 19 Nov 2026',
-  cycle_start: '2026-10-20',
-  cycle_end: '2026-11-19',
+  id: 'cycle-20261001',
+  billing_cycle: 'October 2026',
+  cycle_start: '2026-10-01',
+  cycle_end: '2026-10-31',
   allocation_mode: 'Automatic',
   allocation_mode_raw: 'automatic',
   eligible_personnel_count: 6,
@@ -65,7 +65,7 @@ describe('normalizeHistoryCycle', () => {
   it('maps backend history fields to the Tokens view model', () => {
     const cycle = normalizeHistoryCycle(backendCycle);
 
-    expect(cycle.cycle_label).toBe('20 Oct 2026 – 19 Nov 2026');
+    expect(cycle.cycle_label).toBe('October 2026');
     expect(cycle.status).toBe('Allocated');
     expect(cycle.allocation_mode_raw).toBe('automatic');
     expect(cycle.total_eligible_users).toBe(6);
@@ -105,7 +105,7 @@ describe('normalizeHistoryCycle', () => {
 
   it('preserves an already-normalized history cycle', () => {
     const normalized = {
-      cycle_label: '20 Oct 2026 – 19 Nov 2026',
+      cycle_label: 'October 2026',
       status: 'Allocated',
       allocation_mode_raw: 'manual',
       total_eligible_users: 2,

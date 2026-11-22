@@ -11,10 +11,15 @@ import {
   RefreshCw 
 } from 'lucide-react';
 import { adminAPI } from '../../utils/api';
+import { useAuth } from '../../context/AuthContext';
 import Modal from '../Modal';
 import { toast } from 'react-toastify';
 
-export default function OfficeKitchenModal({ isOpen, onClose, onOfficeUpdated }) {
+export default function OfficeManagementModal({ isOpen, onClose, onOfficeUpdated }) {
+  const { user } = useAuth();
+  const isSuperAdmin = Boolean(user && (user.role === 'super_admin' || user.is_superuser));
+  const ownOfficeId = user?.office_id ?? user?.office ?? null;
+  const ownOfficeName = user?.office_name || user?.diner_profile?.office_name || 'Assigned office';
   const [offices, setOffices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showAddForm, setShowAddForm] = useState(false);
@@ -31,14 +36,17 @@ export default function OfficeKitchenModal({ isOpen, onClose, onOfficeUpdated })
       setLoading(true);
       const res = await adminAPI.getOffices();
       const list = Array.isArray(res.data?.results) ? res.data.results : (Array.isArray(res.data) ? res.data : []);
-      setOffices(list);
+      setOffices(isSuperAdmin ? list : list.filter((office) => String(office.id) === String(ownOfficeId)));
     } catch (err) {
-      console.error('Failed to load offices:', err);
+      if (err?.response?.status === 403) {
+        toast.error('You do not have permission to manage office locations.');
+        return;
+      }
       toast.error('Could not load offices list.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isSuperAdmin, ownOfficeId]);
 
   useEffect(() => {
     if (isOpen) {
@@ -89,7 +97,11 @@ export default function OfficeKitchenModal({ isOpen, onClose, onOfficeUpdated })
       loadOffices();
       if (onOfficeUpdated) onOfficeUpdated();
     } catch (err) {
-      console.error('Error saving office:', err);
+      if (err?.response?.status === 403) {
+        toast.error('You do not have permission to manage office locations.');
+        loadOffices();
+        return;
+      }
       const msg = err.response?.data?.name?.[0] || err.response?.data?.code?.[0] || err.response?.data?.error || 'Failed to save office.';
       toast.error(msg);
     } finally {
@@ -107,7 +119,12 @@ export default function OfficeKitchenModal({ isOpen, onClose, onOfficeUpdated })
       loadOffices();
       if (onOfficeUpdated) onOfficeUpdated();
     } catch (err) {
-      toast.error(`Could not ${action} office.`);
+      if (err?.response?.status === 403) {
+        toast.error('You do not have permission to manage office locations.');
+      } else {
+        toast.error(`Could not ${action} office.`);
+      }
+      loadOffices();
     }
   };
 
@@ -130,6 +147,12 @@ export default function OfficeKitchenModal({ isOpen, onClose, onOfficeUpdated })
           </div>
 
           <div className="flex items-center gap-2">
+            {!isSuperAdmin && (
+              <span className="inline-flex items-center gap-1.5 rounded-xl border border-cobalt-200 bg-cobalt-50 px-2.5 py-1.5 text-xs font-bold text-cobalt-800">
+                <Building2 className="h-3.5 w-3.5 text-cobalt-700" />
+                {ownOfficeName}
+              </span>
+            )}
             <button
               type="button"
               onClick={loadOffices}
@@ -139,23 +162,25 @@ export default function OfficeKitchenModal({ isOpen, onClose, onOfficeUpdated })
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span>Refresh</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (showAddForm) resetForm();
-                else setShowAddForm(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-cobalt-600 hover:bg-cobalt-700 text-white text-xs font-bold shadow-sm transition-colors"
-            >
-              {showAddForm ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-              <span>{showAddForm ? 'Cancel' : 'Add Office'}</span>
-            </button>
+            {isSuperAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (showAddForm) resetForm();
+                  else setShowAddForm(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-cobalt-600 hover:bg-cobalt-700 text-white text-xs font-bold shadow-sm transition-colors"
+              >
+                {showAddForm ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+                <span>{showAddForm ? 'Cancel' : 'Add Office'}</span>
+              </button>
+            )}
           </div>
         </div>
 
         {/* Create / Edit Office Form */}
         <AnimatePresence>
-          {showAddForm && (
+          {isSuperAdmin && showAddForm && (
             <motion.form
               initial={{ opacity: 0, height: 0 }}
               animate={{ opacity: 1, height: 'auto' }}
@@ -193,7 +218,7 @@ export default function OfficeKitchenModal({ isOpen, onClose, onOfficeUpdated })
                     type="text"
                     required
                     maxLength={10}
-                    placeholder="e.g. TRZ or HQ"
+                    placeholder="e.g. OFF-01"
                     value={formData.code}
                     onChange={(e) => setFormData({ ...formData, code: e.target.value.toUpperCase() })}
                     className="w-full px-3 py-1.5 text-xs font-mono font-bold uppercase bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-cobalt-500 focus:outline-none"
@@ -259,28 +284,30 @@ export default function OfficeKitchenModal({ isOpen, onClose, onOfficeUpdated })
                     </h4>
                   </div>
 
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => handleStartEdit(office)}
-                      className="p-1.5 text-slate-500 hover:text-cobalt-600 hover:bg-slate-100 rounded-lg transition-colors"
-                      title="Edit office"
-                    >
-                      <Edit2 className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleActive(office)}
-                      className={`p-1.5 rounded-lg transition-colors ${
-                        office.is_active 
-                          ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50' 
-                          : 'text-emerald-600 hover:bg-emerald-50'
-                      }`}
-                      title={office.is_active ? 'Deactivate location' : 'Activate location'}
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+                  {isSuperAdmin && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleStartEdit(office)}
+                        className="p-1.5 text-slate-500 hover:text-cobalt-600 hover:bg-slate-100 rounded-lg transition-colors"
+                        title="Edit office"
+                      >
+                        <Edit2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleActive(office)}
+                        className={`p-1.5 rounded-lg transition-colors ${
+                          office.is_active 
+                            ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50' 
+                            : 'text-emerald-600 hover:bg-emerald-50'
+                        }`}
+                        title={office.is_active ? 'Deactivate location' : 'Activate location'}
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
                 </div>
 
               </div>

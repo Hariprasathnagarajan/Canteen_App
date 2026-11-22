@@ -75,11 +75,20 @@ const Login = () => {
     try {
       const result = await login({ username: credentials.username.trim(), password: credentials.password });
       if (!(result && result.success)) {
-        const errorMessage = (result && result.error) ? result.error : 'Login failed. Please check your credentials.';
+        const errorMessage = (result && result.error) ? result.error : 'Invalid credentials: Username or password does not match.';
         setFormError(errorMessage);
       }
     } catch (error) {
-      const errorMessage = error.response?.data?.detail || 'Login failed. Please check your credentials.';
+      const d = error.response?.data;
+      const errorMessage =
+        (typeof d === 'string' ? d : null) ||
+        d?.detail ||
+        d?.error ||
+        d?.message ||
+        (Array.isArray(d?.non_field_errors) && d.non_field_errors.length > 0 ? d.non_field_errors[0] : null) ||
+        (Array.isArray(d?.username) && d.username.length > 0 ? `Username: ${d.username[0]}` : null) ||
+        (Array.isArray(d?.password) && d.password.length > 0 ? `Password: ${d.password[0]}` : null) ||
+        'Invalid credentials: Username or password does not match.';
       setFormError(errorMessage);
       toast.error(errorMessage);
     } finally {
@@ -101,20 +110,6 @@ const Login = () => {
         transition={{ duration: 0.25, ease: 'easeOut' }}
         className="w-full max-w-sm flex flex-col my-auto relative"
       >
-        {/* Brand Header with Illustration as Background */}
-        <div className="relative flex flex-col items-center justify-between text-center min-h-[175px] sm:min-h-[195px] mb-1 pt-2 overflow-visible">
-          {/* Background Illustration behind logo and extending down above login box (scaled 4x) */}
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none select-none z-0 overflow-visible">
-            <img
-              src={loginimage}
-              alt="Cafe illustration"
-              className="h-full w-auto object-contain drop-shadow-md scale-[4]"
-            />
-          </div>
-
-          {/* Visual space showcasing the coffee illustration directly above the login box */}
-          <div className="h-10 sm:h-12" />
-        </div>
 
         {/* Clean Login Box */}
         <div className="relative z-10 rounded-3xl border border-slate-200/90 bg-white p-5 sm:p-6 shadow-card">
@@ -134,7 +129,7 @@ const Login = () => {
               </p>
             </div>
             <div>
-              <label htmlFor="username" className="field-label text-[11px] mb-1">Name / Email / Employee ID</label>
+              <label htmlFor="username" className="field-label text-[11px] mb-1">Username / Email / Employee ID</label>
               <div className="relative">
                 <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3 text-ink-mute">
                   <User className="h-4 w-4" strokeWidth={2} />

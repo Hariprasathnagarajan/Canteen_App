@@ -3,11 +3,18 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { X, Printer, Download, CheckCircle2, Clock, Sparkles, Building2, ShieldCheck, FileText } from 'lucide-react';
 import { toast } from 'react-toastify';
 
-export default function ReceiptModal({ order, isOpen, onClose, api }) {
+export default function ReceiptModal({ order, isOpen, onClose, api, onPermissionDenied }) {
   const [receiptDetails, setReceiptDetails] = useState(null);
   const [loading, setLoading] = useState(false);
   const modalRef = useRef(null);
   const printAreaRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  const onPermissionDeniedRef = useRef(onPermissionDenied);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    onPermissionDeniedRef.current = onPermissionDenied;
+  }, [onClose, onPermissionDenied]);
 
   // Close on Escape key press
   useEffect(() => {
@@ -39,32 +46,41 @@ export default function ReceiptModal({ order, isOpen, onClose, api }) {
         }
       }
     } catch (err) {
-      // Fallback gracefully to client-side order object
-      console.warn('Using client-side order details for receipt:', err);
+      if (err?.response?.status === 403) {
+        toast.error('You do not have permission to view this receipt for this office.');
+        if (onPermissionDeniedRef.current) {
+          onPermissionDeniedRef.current(err);
+        }
+        if (onCloseRef.current) {
+          onCloseRef.current();
+        }
+        return;
+      }
+      toast.error(err?.response?.data?.error || 'Could not verify receipt; showing saved order details.');
     } finally {
       setLoading(false);
     }
   }, [order?.id, api]);
 
   useEffect(() => {
-    if (isOpen && order) {
+    setReceiptDetails(null);
+    if (isOpen && order?.id) {
       fetchReceipt();
     }
-  }, [isOpen, order, fetchReceipt]);
+  }, [isOpen, order?.id, fetchReceipt]);
 
   if (!isOpen || !order) return null;
 
   const data = receiptDetails || {
     receipt_number: `VDART-RCPT-${String(order.id).padStart(5, '0')}`,
     order_id: order.id,
+    order_number: order.order_number || order.formatted_order_number || order.id,
     created_at: order.created_at,
     status: order.status,
     total_tokens: order.total_tokens,
     user: {
       username: order.user_details?.username || order.user?.username || 'Employee',
-      name: order.user_details?.first_name 
-        ? `${order.user_details.first_name} ${order.user_details.last_name || ''}`.trim()
-        : (order.user_details?.username || 'VDart Personnel'),
+      name: order.user_details?.name || order.user_details?.username || 'VDart Personnel',
       user_id: order.user_details?.user_id || order.user_id || '—',
       work_shift: order.user?.work_shift || 'day',
     },
@@ -79,11 +95,14 @@ export default function ReceiptModal({ order, isOpen, onClose, api }) {
     cafe_info: {
       name: 'VDart Cafe',
       tagline: 'Corporate Canteen & Refreshment Hub',
-      location: 'VDart Technologies Global Tech Center',
-      canteen_code: 'VDART-HQ-01',
+      location: order.office_name || '',
+      canteen_code: '',
     },
     verification_code: `VDC-${String(order.id).padStart(5, '0')}`,
   };
+
+  const orderLabel = data.order_number || data.order_id;
+  const receiptStatus = data.status === 'approved' ? 'completed' : (data.status || 'pending');
 
   const formattedDate = new Date(data.created_at).toLocaleDateString('en-US', {
     weekday: 'short',
@@ -109,12 +128,12 @@ export default function ReceiptModal({ order, isOpen, onClose, api }) {
 ======================================================
                  VDART CAFE
          Corporate Canteen & Refreshment Hub
-           VDart Technologies Global HQ
+           ${data.cafe_info?.location || 'Canteen'}
 ======================================================
 RECEIPT #: ${data.receipt_number}
 DATE:      ${formattedDate} ${formattedTime}
-ORDER ID:  #${data.order_id}
-STATUS:    ${(data.status || 'COMPLETED').toUpperCase()}
+ORDER ID:  #${orderLabel}
+STATUS:    ${receiptStatus.toUpperCase()}
 CUSTOMER:  ${data.user?.name || data.user?.username} (${data.user?.user_id || 'N/A'})
 SHIFT:     ${(data.user?.work_shift || 'Day').toUpperCase()} SHIFT
 ------------------------------------------------------
@@ -203,7 +222,7 @@ VERIFICATION CODE:  ${data.verification_code}
                 <Building2 className="h-3 w-3" /> VDART CAFE
               </div>
               <h2 className="text-base font-extrabold tracking-tight text-ink uppercase">Token Dining Voucher</h2>
-              <p className="text-[11px] text-ink-mute">VDart Technologies Global Tech Hub</p>
+              {data.cafe_info?.location && <p className="text-[11px] text-ink-mute">{data.cafe_info.location}</p>}
               <p className="font-mono-tokens text-[11px] text-cobalt-700 font-semibold">{data.receipt_number}</p>
             </div>
 
@@ -211,7 +230,7 @@ VERIFICATION CODE:  ${data.verification_code}
             <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-1.5 text-xs shadow-2xs">
                <div className="flex justify-between">
                  <span className="text-ink-mute">Order ID:</span>
-                 <span className="font-mono-tokens font-bold text-ink">#{data.order_id}</span>
+                 <span className="font-mono-tokens font-bold text-ink">#{orderLabel}</span>
                </div>
                <div className="flex flex-wrap justify-between gap-x-2">
                  <span className="text-ink-mute">Date & Time:</span>
@@ -230,15 +249,17 @@ VERIFICATION CODE:  ${data.verification_code}
               <div className="flex justify-between items-center pt-1 border-t border-slate-100">
                 <span className="text-ink-mute">Order Status:</span>
                 <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
-                  data.status === 'completed'
+                  receiptStatus === 'completed'
                     ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
-                    : data.status === 'approved'
-                    ? 'bg-cobalt-100 text-cobalt-900 border border-cobalt-300'
-                    : data.status === 'declined'
+                    : (receiptStatus === 'declined' || receiptStatus === 'cancelled')
                     ? 'bg-red-100 text-red-900 border border-red-300'
+                    : receiptStatus === 'ready'
+                    ? 'bg-indigo-100 text-indigo-900 border border-indigo-300'
+                    : receiptStatus === 'preparing'
+                    ? 'bg-sky-100 text-sky-900 border border-sky-300'
                     : 'bg-cobalt-100 text-cobalt-900 border border-cobalt-300'
                 }`}>
-                  <CheckCircle2 className="h-3 w-3" /> {data.status}
+                  <CheckCircle2 className="h-3 w-3" /> {receiptStatus}
                 </span>
               </div>
             </div>
