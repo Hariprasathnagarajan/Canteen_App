@@ -1,15 +1,14 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { 
-  Search, 
-  X, 
-  CheckCircle2, 
-  TriangleAlert, 
-  UtensilsCrossed, 
-  Hourglass, 
-  ArrowRight, 
-  Receipt, 
+import {
+  Search,
+  X,
+  CheckCircle2,
+  TriangleAlert,
+  UtensilsCrossed,
+  ArrowRight,
+  Receipt,
   Check,
   LayoutGrid,
   List,
@@ -27,95 +26,6 @@ import { broadcastOrderEvent, subscribeToMenuUpdates, subscribeToTokenUpdates } 
 
 const DINER_ROLES = ['employee', 'intern', 'guest'];
 
-const CATEGORY_META = [
-  { key: 'meal', label: 'Meals', Icon: UtensilsCrossed },
-  { key: 'snack', label: 'Snacks', Icon: Cookie },
-  { key: 'beverage', label: 'Beverages', Icon: CupSoda },
-];
-
-const toNumber = (value) => {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : 0;
-};
-
-const fillPercent = (used, limit) => (limit > 0 ? Math.min(100, Math.max(0, (used / limit) * 100)) : 0);
-
-const readWallet = (user) => {
-  const profile = user?.diner_profile;
-  return {
-    daily_limit: profile?.daily_limit ?? user?.daily_limit ?? 0,
-    tokens_used_today: profile?.tokens_used_today ?? user?.tokens_used_today ?? 0,
-    daily_remaining: profile?.daily_remaining ?? user?.daily_remaining,
-    category_limits: profile?.category_limits ?? user?.category_limits ?? {},
-    category_usage: profile?.category_usage ?? user?.category_usage ?? {},
-    category_remaining: profile?.category_remaining ?? user?.category_remaining ?? {},
-  };
-};
-
-function ShiftLimitMeter({ wallet }) {
-  const dailyLimit = toNumber(wallet.daily_limit);
-  const usedToday = toNumber(wallet.tokens_used_today);
-  const dailyRemaining = wallet.daily_remaining == null
-    ? Math.max(0, dailyLimit - usedToday)
-    : toNumber(wallet.daily_remaining);
-  const categories = CATEGORY_META.map(({ key, label, Icon }) => {
-    const limit = toNumber(wallet.category_limits?.[key]);
-    const used = toNumber(wallet.category_usage?.[key]);
-    const remaining = wallet.category_remaining?.[key] == null
-      ? Math.max(0, limit - used)
-      : toNumber(wallet.category_remaining[key]);
-    return { key, label, Icon, limit, used, remaining };
-  }).filter((c) => c.limit > 0 || c.used > 0 || c.remaining > 0);
-
-  if (dailyLimit <= 0 && categories.length === 0) return null;
-
-  return (
-    <div className="rounded-2xl border border-slate-200/80 bg-white p-3 shadow-2xs">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <Hourglass className="h-3.5 w-3.5 text-cobalt-600" strokeWidth={2} />
-          <span className="text-[10px] font-bold uppercase tracking-wider text-ink-mute">Shift Limit</span>
-        </div>
-        {dailyLimit > 0 ? (
-          <span className="font-mono-tokens text-[11px] font-bold text-ink">
-            {usedToday} / {dailyLimit} tk
-          </span>
-        ) : (
-          <span className="text-[11px] font-semibold text-ink-mute">No daily limit set</span>
-        )}
-      </div>
-      {dailyLimit > 0 && (
-        <>
-          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-slate-100">
-            <div
-              className="h-full rounded-full bg-cobalt-600 transition-all"
-              style={{ width: `${fillPercent(usedToday, dailyLimit)}%` }}
-            />
-          </div>
-          <p className="mt-1 text-[10px] font-semibold text-ink-mute">
-            {dailyRemaining} tk remaining this shift
-          </p>
-        </>
-      )}
-      {categories.length > 0 && (
-        <div className="mt-2 grid grid-cols-3 gap-1.5 border-t border-slate-100 pt-2">
-          {categories.map(({ key, label, Icon, limit, remaining }) => (
-            <div key={key} className="rounded-xl bg-slate-50 px-2 py-1.5">
-              <div className="flex items-center gap-1 text-[10px] font-bold text-ink-mute">
-                <Icon className="h-3 w-3 shrink-0 text-cobalt-600" strokeWidth={2} />
-                <span className="truncate">{label}</span>
-              </div>
-              <p className="mt-0.5 font-mono-tokens text-[11px] font-bold text-ink">
-                {limit > 0 ? `${remaining}/${limit}` : remaining}
-              </p>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
 export default function MenuExperience({ api, serviceNote }) {
   const navigate = useNavigate();
   const [menuItems, setMenuItems] = useState([]);
@@ -129,7 +39,6 @@ export default function MenuExperience({ api, serviceNote }) {
   const { user, updateUser } = useAuth();
   const isDiner = DINER_ROLES.includes(user?.role);
   const canOrder = isDiner;
-  const wallet = useMemo(() => readWallet(user), [user]);
   const dinerOfficeId = user?.office_id ?? user?.diner_profile?.office_id;
   const campusName = user?.office_name || user?.diner_profile?.office_name;
   const hasAssignedOffice = Boolean(user?.office_id || user?.office);
@@ -257,24 +166,47 @@ export default function MenuExperience({ api, serviceNote }) {
     if (!item.is_available) return;
     setCart((prev) => {
       const ex = prev.find((c) => c.menu_item_id === item.id);
-      if (ex) return prev.map((c) => (c.menu_item_id === item.id ? { ...c, quantity: c.quantity + 1 } : c));
+      if (ex) return prev.map((c) => (c.menu_item_id === item.id ? { ...c, quantity: c.quantity + 1, item, price: item.price } : c));
       return [...prev, { menu_item_id: item.id, quantity: 1, item, price: item.price }];
     });
   };
 
-  const removeFromCart = (itemId) => {
+  const incrementCartItem = (itemId) => {
+    const menuItem = menuItems.find((i) => i.id === itemId);
+    if (menuItem && !menuItem.is_available) return;
+    setCart((prev) => prev.map((c) => (c.menu_item_id === itemId ? { ...c, quantity: c.quantity + 1 } : c)));
+  };
+
+  const decrementCartItem = (itemId) => {
     setCart((prev) => {
       const ex = prev.find((c) => c.menu_item_id === itemId);
-      if (ex?.quantity > 1) return prev.map((c) => (c.menu_item_id === itemId ? { ...c, quantity: c.quantity - 1 } : c));
+      if (!ex) return prev;
+      if (ex.quantity > 1) return prev.map((c) => (c.menu_item_id === itemId ? { ...c, quantity: c.quantity - 1 } : c));
       return prev.filter((c) => c.menu_item_id !== itemId);
     });
   };
+
+  const removeCartItem = (itemId) => {
+    setCart((prev) => prev.filter((c) => c.menu_item_id !== itemId));
+  };
+
+  const removeFromCart = decrementCartItem;
+
+  useEffect(() => {
+    if (menuItems.length === 0) return;
+    setCart((prev) => prev.map((c) => {
+      const latest = menuItems.find((m) => m.id === c.menu_item_id);
+      if (!latest) return { ...c, unavailable: true };
+      return { ...c, item: latest, price: latest.price, unavailable: !latest.is_available };
+    }));
+  }, [menuItems]);
 
   const qtyOf = (id) => cart.find((c) => c.menu_item_id === id)?.quantity || 0;
   const total = cart.reduce((s, c) => s + c.price * c.quantity, 0);
   const count = cart.reduce((s, c) => s + c.quantity, 0);
   const balance = user?.diner_profile?.monthly_tokens ?? user?.monthly_tokens ?? user?.tokens ?? 0;
   const insufficient = canOrder && total > balance;
+  const hasUnavailableItems = cart.some((c) => c.unavailable);
 
   const denyOrder = useCallback(() => {
     showMessage('403 Forbidden — only diner accounts (employee, intern, guest) can place orders.', 'error');
@@ -283,6 +215,10 @@ export default function MenuExperience({ api, serviceNote }) {
   const placeOrder = async () => {
     if (!canOrder) {
       denyOrder();
+      return;
+    }
+    if (hasUnavailableItems) {
+      showMessage('Remove unavailable items from cart to continue.', 'error');
       return;
     }
     if (!cart.length || insufficient) {
@@ -364,19 +300,16 @@ export default function MenuExperience({ api, serviceNote }) {
       )}
 
       {isDiner && (
-        <>
-          {hasAssignedOffice ? (
-            <div className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-cobalt-100 bg-cobalt-50 px-3 py-1.5 text-[11px] font-semibold text-cobalt-800">
-              <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span className="truncate">Ordering from: {campusName || 'Your assigned campus'}</span>
-            </div>
-          ) : (
-            <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
-              Your profile is not assigned to an office yet. Please ask an administrator to assign your dining location before placing an order.
-            </div>
-          )}
-          <ShiftLimitMeter wallet={wallet} />
-        </>
+        hasAssignedOffice ? (
+          <div className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-cobalt-100 bg-cobalt-50 px-3 py-1.5 text-[11px] font-semibold text-cobalt-800">
+            <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">Ordering from: {campusName || 'Your assigned campus'}</span>
+          </div>
+        ) : (
+          <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
+            Your profile is not assigned to an office yet. Please ask an administrator to assign your dining location before placing an order.
+          </div>
+        )
       )}
 
       {/* Compact Search Bar */}
@@ -579,14 +512,19 @@ export default function MenuExperience({ api, serviceNote }) {
 
       {/* Compact Floating Cart Dock */}
       <CartDock
+        items={cart}
         count={count}
         total={total}
         balance={balance}
         placing={placing}
         insufficient={insufficient}
+        hasUnavailableItems={hasUnavailableItems}
         canOrder={canOrder}
         onOrder={placeOrder}
         onDenied={denyOrder}
+        onIncrement={incrementCartItem}
+        onDecrement={decrementCartItem}
+        onRemove={removeCartItem}
       />
 
       {/* Order Placement Success Dialog */}
