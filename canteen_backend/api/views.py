@@ -172,6 +172,17 @@ from .serializers import (
 )
 
 
+def _order_customer_name(order, fallback='Deleted User'):
+    if order.user:
+        return order.user.get_full_name() or order.user.username
+    diner = getattr(order, 'diner', None)
+    if diner and getattr(diner, 'auth_user', None):
+        return diner.auth_user.get_full_name() or diner.auth_user.username
+    if diner and diner.badge_id:
+        return diner.badge_id
+    return fallback
+
+
 @api_view(['GET'])
 @permission_classes([IsStaffAdminOrAdmin])
 def admin_filter_options_view(request):
@@ -730,11 +741,9 @@ class CustomTokenObtainPairView(TokenObtainPairView):
         response = super().post(request, *args, **kwargs)
         if response.status_code == 200:
             remember_me = request.data.get('remember_me', False)
-            username = request.data.get('username')
-            if username and hasattr(request, 'session'):
-                user = CustomUser.objects.filter(username=username).first()
-                if not user:
-                    user = CustomUser.objects.filter(user_id=username).first()
+            resolved_username = response.data.get('username') or (response.data.get('user') or {}).get('username')
+            if resolved_username and hasattr(request, 'session'):
+                user = CustomUser.objects.filter(username=resolved_username, is_deleted=False).first()
                 if user:
                     from django.contrib.auth import login as django_login
                     from django.conf import settings
@@ -824,11 +833,12 @@ def login_view(request):
         'use_default_password': user.use_default_password,
     })
     if user.role in CustomUser.DINER_ROLES:
-        diner = user.diner_profile
+        diner = user._diner_profile_or_none()
+        balance = diner.monthly_tokens if diner else 0
         user_payload.update({
-            'tokens': diner.monthly_tokens,
-            'monthly_tokens': diner.monthly_tokens,
-            'tokens_remaining': diner.monthly_tokens,
+            'tokens': balance,
+            'monthly_tokens': balance,
+            'tokens_remaining': balance,
         })
 
     response_data = {
@@ -3007,27 +3017,35 @@ def employee_place_order(request):
     return _process_order_placement(request)
 
 
-# Employee: View orders
-@api_view(['GET'])
-@permission_classes([IsEmployeeOrIntern])
-def employee_orders(request):
+def _diner_orders_response(request):
     ensure_user_monthly_tokens(request.user)
-    diner = request.user.diner_profile
-    orders = Order.objects.filter(diner=diner).select_related('user', 'diner').prefetch_related('order_items__menu_item')
+    diner = request.user._diner_profile_or_none()
+    if not diner:
+        return Response({
+            'today_orders': [],
+            'past_orders': [],
+            'server_time': timezone.now().isoformat(),
+            'tokens_balance': 0,
+        })
+    orders = Order.objects.filter(diner=diner).select_related('user', 'diner', 'office').prefetch_related('order_items__menu_item')
     today = timezone.now().date()
 
     today_orders = orders.filter(created_at__date=today)
     past_orders = orders.exclude(created_at__date=today)
 
-    today_serializer = OrderSerializer(today_orders, many=True)
-    past_serializer = OrderSerializer(past_orders, many=True)
-
     return Response({
-        'today_orders': today_serializer.data,
-        'past_orders': past_serializer.data,
+        'today_orders': OrderSerializer(today_orders, many=True).data,
+        'past_orders': OrderSerializer(past_orders, many=True).data,
         'server_time': timezone.now().isoformat(),
         'tokens_balance': diner.monthly_tokens,
     })
+
+
+# Employee: View orders
+@api_view(['GET'])
+@permission_classes([IsEmployeeOrIntern])
+def employee_orders(request):
+    return _diner_orders_response(request)
 
 
 # ✅ Guest: View menu
@@ -3063,23 +3081,7 @@ def guest_menu(request):
 @api_view(['GET'])
 @permission_classes([IsGuest])
 def guest_orders(request):
-    ensure_user_monthly_tokens(request.user)
-    diner = request.user.diner_profile
-    orders = Order.objects.filter(diner=diner).select_related('user', 'diner').prefetch_related('order_items__menu_item')
-    today = timezone.now().date()
-
-    today_orders = orders.filter(created_at__date=today)
-    past_orders = orders.exclude(created_at__date=today)
-
-    today_serializer = OrderSerializer(today_orders, many=True)
-    past_serializer = OrderSerializer(past_orders, many=True)
-
-    return Response({
-        'today_orders': today_serializer.data,
-        'past_orders': past_serializer.data,
-        'server_time': timezone.now().isoformat(),
-        'tokens_balance': diner.monthly_tokens,
-    })
+    return _diner_orders_response(request)
 
 
 # ✅ Guest: Place order
@@ -5779,7 +5781,7 @@ def staff_admin_dashboard_view(request):
             'created_at': o.created_at.astimezone(kolkata_tz).strftime('%Y-%m-%d %H:%M:%S'),
             'user_id': o.diner.badge_id if o.diner_id else ((o.user.user_id or '') if o.user else ''),
             'username': o.user.username if o.user else (o.diner.badge_id if o.diner else 'Deleted User'),
-            'customer_name': (o.user.get_full_name() or o.user.username) if o.user else (o.diner.name if o.diner else 'Deleted User'),
+            'customer_name': _order_customer_name(o),
             'role': o.diner.diner_type if o.diner_id else (o.user.role if o.user else 'diner'),
             'work_shift': o.diner.work_shift if o.diner_id else ((o.user.work_shift or '') if o.user else ''),
             'total_tokens': o.total_tokens,
@@ -6123,21 +6125,18 @@ class AdminPasswordResetViewSet(viewsets.ModelViewSet):
     serializer_class = PasswordResetRequestSerializer
     permission_classes = [IsAdmin]
 
-    def initial(self, request, *args, **kwargs):
-        super().initial(request, *args, **kwargs)
-        if self.action in {'create', 'update', 'partial_update', 'destroy', 'toggle_freeze'} and _allocation_mutations_frozen():
-            raise DRFValidationError(
-                'Allocation schedules are frozen while the execution window is locked or completed.'
-            )
-
     def get_queryset(self):
         return PasswordResetRequest.objects.select_related('user', 'reviewed_by').all()
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
-        """Approve the request. The password is never set or revealed here -
-        the user receives a one-time permission to choose their own password."""
+        """Approve the request and restore default Employee ID password so the user can choose a new password."""
         reset_req = self.get_object()
+        if not reset_req.user:
+            return Response(
+                {'error': 'Cannot approve password reset: target user account no longer exists.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
         if _privileged_change_denied(request.user, target_role=reset_req.user.role):
             return Response(
                 {'error': 'Only a Super Admin can approve reset requests for privileged accounts.'},
@@ -6150,6 +6149,7 @@ class AdminPasswordResetViewSet(viewsets.ModelViewSet):
             )
         reset_req.approve(request.user)
         default_pwd = default_password_for(reset_req.user)
+        run_in_thread(send_password_reset_approved_email, reset_req.user, default_pwd)
         return Response({
             'status': 'success',
             'message': f"Approved. Password for {reset_req.user.username} has been reset to default Employee ID ({default_pwd}).",
@@ -6162,7 +6162,8 @@ class AdminPasswordResetViewSet(viewsets.ModelViewSet):
     def reject(self, request, pk=None):
         """Reject password reset request"""
         reset_req = self.get_object()
-        if _privileged_change_denied(request.user, target_role=reset_req.user.role):
+        target_role = reset_req.user.role if reset_req.user else None
+        if _privileged_change_denied(request.user, target_role=target_role):
             return Response(
                 {'error': 'Only a Super Admin can reject reset requests for privileged accounts.'},
                 status=status.HTTP_403_FORBIDDEN
@@ -6174,9 +6175,12 @@ class AdminPasswordResetViewSet(viewsets.ModelViewSet):
             )
         notes = request.data.get('notes', '')
         reset_req.reject(request.user, notes)
+        if reset_req.user:
+            run_in_thread(send_password_reset_rejected_email, reset_req.user, notes)
+        target_label = reset_req.user.username if reset_req.user else f'request #{reset_req.id}'
         return Response({
             'status': 'success',
-            'message': f'Password reset request for {reset_req.user.username} has been rejected.'
+            'message': f'Password reset request for {target_label} has been rejected.'
         })
 
 
@@ -6240,7 +6244,7 @@ def cancel_order_view(request, order_id):
         'message': f'Order #{order.id} has been cancelled successfully. {order.total_tokens} tokens have been refunded.',
         'order_id': order.id,
         'tokens_refunded': refunded,
-        'current_balance': order.user.current_tokens()
+        'current_balance': order.user.current_tokens() if order.user else (diner.monthly_tokens if diner else 0)
     })
 
 
@@ -6778,7 +6782,7 @@ def role_scoped_export_view(request, export_type):
         ]
         rows = [[
             item.claim_number, item.created_at.isoformat(), item.bill_date.isoformat() if item.bill_date else '', item.office.name if item.office else '',
-            item.submitted_by.username, item.title, item.category, item.requested_amount_inr,
+            item.submitted_by.username if item.submitted_by else '', item.title, item.category, item.requested_amount_inr,
             item.total_amount_inr if item.status in {'approved', 'paid'} else '',
             item.total_amount_inr if item.status == 'paid' else '', item.status,
             item.reviewed_by.username if item.reviewed_by else '', item.paid_by.username if item.paid_by else '',
@@ -6813,8 +6817,9 @@ def role_scoped_export_view(request, export_type):
         columns = ['Order #', 'Date/Time', 'Office', 'Diner ID', 'Diner Name', 'Role', 'Items', 'Total Tokens', 'Total INR', 'Status', 'Accepted By', 'Cancellation Reason']
         rows = [[
             item.formatted_order_number, item.created_at.isoformat(), item.office.name if item.office else '',
-            item.diner.badge_id if item.diner else (item.user.user_id or item.user.username),
-            item.user.username, item.diner.diner_type if item.diner else item.user.role,
+            item.diner.badge_id if item.diner else ((item.user.user_id or item.user.username) if item.user else 'Deleted User'),
+            item.user.username if item.user else (item.diner.badge_id if item.diner else 'Deleted User'),
+            item.diner.diner_type if item.diner else (item.user.role if item.user else 'diner'),
             '; '.join(f'{line.menu_item.name} x{line.quantity}' for line in item.order_items.all()),
             item.total_tokens, item.total_amount_inr, item.status,
             item.accepted_by.username if item.accepted_by else '', item.cancellation_reason,
@@ -7233,7 +7238,7 @@ def audit_export_view(request):
                 'order_id': o.id,
                 'date': o.created_at.astimezone(kolkata_tz).strftime('%Y-%m-%d %H:%M:%S'),
                 'username': o.user.username if o.user else (o.diner.badge_id if o.diner else 'Deleted User'),
-                'name': (o.user.get_full_name() or o.user.username) if o.user else (o.diner.name if o.diner else 'Deleted User'),
+                'name': _order_customer_name(o),
                 'user_id': o.diner.badge_id if o.diner_id else ((o.user.user_id or '') if o.user else ''),
                 'role': o.diner.diner_type if o.diner_id else (o.user.role if o.user else 'diner'),
                 'shift': o.diner.work_shift if o.diner_id else ((o.user.work_shift or '') if o.user else ''),
@@ -7415,7 +7420,7 @@ def audit_export_view(request):
                 o.id,
                 dt_str,
                 sanitize(o.diner.badge_id if o.diner_id else ((o.user.user_id or '') if o.user else '')),
-                sanitize((o.user.get_full_name() or o.user.username) if o.user else (o.diner.name if o.diner else 'Deleted User')),
+                sanitize(_order_customer_name(o)),
                 sanitize(o.user.username if o.user else (o.diner.badge_id if o.diner else 'Deleted User')),
                 (o.diner.diner_type if o.diner_id else (o.user.role if o.user else 'diner')).capitalize(),
                 (o.diner.work_shift if o.diner_id else ((o.user.work_shift or 'day') if o.user else 'day')).capitalize(),
@@ -7672,7 +7677,7 @@ def audit_export_view(request):
                     str(o.id),
                     dt_str,
                     str(o.diner.badge_id if o.diner_id else ((o.user.user_id or '') if o.user else '')),
-                    str((o.user.get_full_name() or o.user.username) if o.user else (o.diner.name if o.diner else 'Deleted User')),
+                    str(_order_customer_name(o)),
                     str(o.diner.diner_type if o.diner_id else (o.user.role if o.user else 'diner')),
                     str(o.status),
                     str(o.total_tokens),
@@ -7786,7 +7791,7 @@ def audit_export_view(request):
                     sanitize(o.id),
                     sanitize(dt_str),
                     sanitize(o.diner.badge_id if o.diner_id else ((o.user.user_id or '') if o.user else '')),
-                    sanitize((o.user.get_full_name() or o.user.username) if o.user else (o.diner.name if o.diner else 'Deleted User')),
+                    sanitize(_order_customer_name(o)),
                     sanitize(o.user.username if o.user else (o.diner.badge_id if o.diner else 'Deleted User')),
                     sanitize(o.diner.diner_type if o.diner_id else (o.user.role if o.user else 'diner')),
                     sanitize(o.diner.work_shift if o.diner_id else ((o.user.work_shift or '') if o.user else '')),
@@ -7811,7 +7816,7 @@ def audit_export_view(request):
                     sanitize(o.id),
                     sanitize(dt_str),
                     sanitize(o.diner.badge_id if o.diner_id else ((o.user.user_id or '') if o.user else '')),
-                    sanitize((o.user.get_full_name() or o.user.username) if o.user else (o.diner.name if o.diner else 'Deleted User')),
+                    sanitize(_order_customer_name(o)),
                     sanitize(o.user.username if o.user else (o.diner.badge_id if o.diner else 'Deleted User')),
                     sanitize(o.diner.diner_type if o.diner_id else (o.user.role if o.user else 'diner')),
                     sanitize(o.diner.work_shift if o.diner_id else ((o.user.work_shift or '') if o.user else '')),

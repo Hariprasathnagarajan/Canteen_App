@@ -317,7 +317,7 @@ def get_past_cycle_token_metrics(target_date=None, office_id=None):
             status__in=['approved', 'completed']
         )
         if office_id is not None:
-            past_orders = past_orders.filter(kitchen__office_id=office_id)
+            past_orders = past_orders.filter(office_id=office_id)
         past_total_spent = past_orders.aggregate(total=Sum('total_tokens'))['total'] or 0
         past_orders_count = past_orders.count()
         past_dists = TokenDistribution.objects.filter(allocation_month=prev_start)

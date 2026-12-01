@@ -716,9 +716,14 @@ class OrderSerializer(serializers.ModelSerializer):
     def get_user_details(self, obj):
         diner = obj.diner
         user = obj.user
+        diner_name = (
+            (diner.auth_user.get_full_name() or diner.auth_user.username)
+            if (diner and diner.auth_user_id and diner.auth_user)
+            else (diner.badge_id if diner else 'Deleted User')
+        )
         return {
             'username': user.username if user else (diner.badge_id if diner else 'Deleted User'),
-            'name': (user.get_full_name() or user.username) if user else (diner.name if diner else 'Deleted User'),
+            'name': (user.get_full_name() or user.username) if user else diner_name,
             'user_id': diner.badge_id if diner else (user.user_id if user else None),
             'role': user.role if user else (diner.diner_type if diner else 'diner'),
             'work_shift': diner.work_shift if diner else (user.work_shift if user else None),
@@ -806,7 +811,7 @@ class TokenDistributionSerializer(serializers.ModelSerializer):
         if obj.diner and obj.diner.auth_user:
             return obj.diner.auth_user.get_full_name() or obj.diner.auth_user.username
         if obj.diner:
-            return obj.diner.name or obj.diner.badge_id
+            return obj.diner.badge_id or 'Deleted User'
         return 'Deleted User'
 
 
@@ -967,8 +972,10 @@ class FinancialTransactionSerializer(serializers.ModelSerializer):
     def get_user_name(self, obj):
         if obj.user:
             return obj.user.get_full_name() or obj.user.username
+        if obj.diner and obj.diner.auth_user:
+            return obj.diner.auth_user.get_full_name() or obj.diner.auth_user.username
         if obj.diner:
-            return obj.diner.name or obj.diner.badge_id
+            return obj.diner.badge_id or 'Company / General'
         return 'Company / General'
 
 
@@ -1072,11 +1079,12 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
             'use_default_password': user.use_default_password,
         })
         if user.role in CustomUser.DINER_ROLES:
-            diner = user.diner_profile
+            diner = user._diner_profile_or_none()
+            balance = diner.monthly_tokens if diner else 0
             user_payload.update({
-                'tokens': diner.monthly_tokens,
-                'monthly_tokens': diner.monthly_tokens,
-                'tokens_remaining': diner.monthly_tokens,
+                'tokens': balance,
+                'monthly_tokens': balance,
+                'tokens_remaining': balance,
             })
         data['user'] = user_payload
         for k, v in user_payload.items():

@@ -18,9 +18,11 @@ SECRET_KEY = config('SECRET_KEY', default='django-insecure-canteen-app-productio
 DEBUG = config('DEBUG', default=True, cast=_safe_bool)
 
 _cmd_line = ' '.join(sys.argv).lower()
-_is_dev_cmd = any(cmd in _cmd_line for cmd in ['runserver', 'test', 'uvicorn', 'daphne'])
-_is_render = (os.environ.get('RENDER') == 'true') or bool(os.environ.get('RENDER_INSTANCE_ID'))
-IS_LOCAL_DEV = _is_dev_cmd or not _is_render
+_is_dev_cmd = any(cmd in _cmd_line for cmd in ['runserver', 'test'])
+_is_render = (os.environ.get('RENDER', '').strip().lower() == 'true') or bool(os.environ.get('RENDER_INSTANCE_ID'))
+_is_prod_env = config('ENVIRONMENT', default='development').strip().lower() == 'production'
+IS_LOCAL_DEV = _is_dev_cmd or (not _is_render and not _is_prod_env and DEBUG)
+IS_PRODUCTION = (_is_render or _is_prod_env or not DEBUG) and not _is_dev_cmd
 
 if not DEBUG and SECRET_KEY == 'django-insecure-canteen-app-production-secret-key-change-me':
     raise ImproperlyConfigured(
@@ -125,12 +127,6 @@ for _origin in _extra.split(','):
 # SameSite must be 'None' and Secure must be True.
 # In local development over HTTP, cookies cannot be Secure=True with SameSite=None,
 # otherwise browsers reject them.
-_cmd_line = ' '.join(sys.argv).lower()
-_is_dev_cmd = any(cmd in _cmd_line for cmd in ['runserver', 'test', 'uvicorn', 'daphne'])
-_is_render = (os.environ.get('RENDER') == 'true') or bool(os.environ.get('RENDER_INSTANCE_ID'))
-IS_LOCAL_DEV = _is_dev_cmd or not _is_render
-
-IS_PRODUCTION = (config('ENVIRONMENT', default='development').lower() == 'production' or not DEBUG) and not IS_LOCAL_DEV
 
 # Namespaced cookie names: local dev shares the `localhost` domain namespace
 # with every other app the developer runs, so generic `sessionid`/`csrftoken`
@@ -141,7 +137,7 @@ SESSION_COOKIE_AGE = 1209600  # 2 weeks
 SESSION_COOKIE_DOMAIN = config('SESSION_COOKIE_DOMAIN', default=None)
 SESSION_COOKIE_PATH = '/'
 SESSION_COOKIE_HTTPONLY = True
-SESSION_COOKIE_SECURE = False if IS_LOCAL_DEV else config('SESSION_COOKIE_SECURE', default=IS_PRODUCTION, cast=bool)
+SESSION_COOKIE_SECURE = False if IS_LOCAL_DEV else config('SESSION_COOKIE_SECURE', default=IS_PRODUCTION, cast=_safe_bool)
 SESSION_COOKIE_SAMESITE = 'Lax' if (IS_LOCAL_DEV or not SESSION_COOKIE_SECURE) else 'None'
 
 CSRF_COOKIE_NAME = config('CSRF_COOKIE_NAME', default='vcafe_csrftoken')
@@ -149,7 +145,7 @@ CSRF_COOKIE_AGE = 31449600  # 1 year
 CSRF_COOKIE_DOMAIN = config('CSRF_COOKIE_DOMAIN', default=None)
 CSRF_COOKIE_PATH = '/'
 CSRF_COOKIE_HTTPONLY = False  # Frontend needs to read csrftoken for X-CSRFToken header
-CSRF_COOKIE_SECURE = False if IS_LOCAL_DEV else config('CSRF_COOKIE_SECURE', default=IS_PRODUCTION, cast=bool)
+CSRF_COOKIE_SECURE = False if IS_LOCAL_DEV else config('CSRF_COOKIE_SECURE', default=IS_PRODUCTION, cast=_safe_bool)
 CSRF_COOKIE_SAMESITE = 'Lax' if (IS_LOCAL_DEV or not CSRF_COOKIE_SECURE) else 'None'
 CSRF_USE_SESSIONS = False
 
@@ -169,20 +165,41 @@ TEMPLATES = [
     },
 ]
 
-# PostgreSQL is used in every environment. DATABASE_URL takes precedence for
-# Render; local development defaults to the LAN PostgreSQL instance.
+# Database configuration:
+# Supports USE_SQLITE=True for isolated local development/testing, DATABASE_URL
+# for managed Render Postgres, or explicit DB_* PostgreSQL variables with SSL.
+USE_SQLITE = config('USE_SQLITE', default=False, cast=_safe_bool)
 DATABASE_URL = config('DATABASE_URL', default='').strip()
 DB_CONN_MAX_AGE = config('DB_CONN_MAX_AGE', default=600, cast=int)
+DB_SSLMODE = config('DB_SSLMODE', default='prefer').strip().lower()
+DB_CONNECT_TIMEOUT = config('DB_CONNECT_TIMEOUT', default=10, cast=int)
 
-if DATABASE_URL:
+if USE_SQLITE:
     DATABASES = {
-        'default': dj_database_url.parse(
-            DATABASE_URL,
-            conn_max_age=DB_CONN_MAX_AGE,
-            ssl_require=config('DB_SSLMODE', default='prefer').strip().lower() == 'require',
-        )
+        'default': {
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': BASE_DIR / 'db.sqlite3',
+        }
     }
+elif DATABASE_URL:
+    db_config = dj_database_url.parse(
+        DATABASE_URL,
+        conn_max_age=DB_CONN_MAX_AGE,
+        ssl_require=(DB_SSLMODE == 'require'),
+    )
+    if 'postgresql' in db_config.get('ENGINE', ''):
+        options = dict(db_config.get('OPTIONS') or {})
+        options.setdefault('connect_timeout', DB_CONNECT_TIMEOUT)
+        if DB_SSLMODE:
+            options.setdefault('sslmode', DB_SSLMODE)
+        db_config['OPTIONS'] = options
+    DATABASES = {'default': db_config}
 else:
+    pg_options = {
+        'connect_timeout': DB_CONNECT_TIMEOUT,
+    }
+    if DB_SSLMODE:
+        pg_options['sslmode'] = DB_SSLMODE
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
@@ -192,9 +209,7 @@ else:
             'HOST': config('DB_HOST', default='122.187.65.117'),
             'PORT': config('DB_PORT', default='5432'),
             'CONN_MAX_AGE': DB_CONN_MAX_AGE,
-            'OPTIONS': {
-                'connect_timeout': config('DB_CONNECT_TIMEOUT', default=10, cast=int),
-            },
+            'OPTIONS': pg_options,
         }
     }
 
@@ -309,4 +324,41 @@ else:
             'BACKEND': 'channels.layers.InMemoryChannelLayer',
         },
     }
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'verbose': {
+            'format': '%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'verbose',
+        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': config('LOG_LEVEL', default='INFO'),
+    },
+    'loggers': {
+        'django.request': {
+            'handlers': ['console'],
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'django.db.backends': {
+            'handlers': ['console'],
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'api': {
+            'handlers': ['console'],
+            'level': config('API_LOG_LEVEL', default='INFO'),
+            'propagate': False,
+        },
+    },
+}
 

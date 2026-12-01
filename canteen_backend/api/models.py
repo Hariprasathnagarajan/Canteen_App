@@ -659,14 +659,16 @@ class Order(models.Model):
 
     def refund_tokens(self, reason=None):
         """Safely refund deducted tokens to user if order is declined/cancelled (idempotent, row-locked)"""
-        if not self.tokens_refunded and self.total_tokens > 0 and self.user.role not in ['admin', 'super_admin', 'finance', 'staff_admin', 'staff']:
+        actor_role = self.user.role if self.user else (self.diner.diner_type if self.diner else None)
+        if not self.tokens_refunded and self.total_tokens > 0 and (self.user_id or self.diner_id) and actor_role not in ['admin', 'super_admin', 'finance', 'staff_admin', 'staff']:
             with transaction.atomic():
                 try:
                     diner = CafeteriaDiner.objects.select_for_update().get(
                         pk=self.diner_id
                     ) if self.diner_id else CafeteriaDiner.objects.select_for_update().get(auth_user_id=self.user_id)
                 except CafeteriaDiner.DoesNotExist as exc:
-                    raise ValueError(f"Diner account '{self.user.username}' has no diner profile.") from exc
+                    actor_label = self.user.username if self.user else f"order:{self.pk}"
+                    raise ValueError(f"Diner account '{actor_label}' has no diner profile.") from exc
                 diner.monthly_tokens += self.total_tokens
                 diner.save(update_fields=['monthly_tokens'])
                 self.tokens_refunded = True
@@ -887,6 +889,8 @@ class PasswordResetRequest(models.Model):
 
     def approve(self, admin_user):
         """Approve the request: reset user's password to their default Employee ID and allow new password setup."""
+        if not self.user:
+            raise ValueError('Cannot approve password reset request: target user account has been removed.')
         self.status = 'approved'
         self.reviewed_at = timezone.now()
         self.reviewed_by = admin_user
@@ -905,7 +909,8 @@ class PasswordResetRequest(models.Model):
         self.reviewed_by = admin_user
         self.admin_notes = notes or f'Rejected by {admin_user.username}.'
         self.save(update_fields=['status', 'reviewed_at', 'reviewed_by', 'admin_notes'])
-        CustomUser.objects.filter(pk=self.user_id).update(password_reset_allowed=False)
+        if self.user_id:
+            CustomUser.objects.filter(pk=self.user_id).update(password_reset_allowed=False)
 
     def mark_consumed(self, ip_address=None):
         self.reset_completed_at = timezone.now()
@@ -913,7 +918,8 @@ class PasswordResetRequest(models.Model):
         self.save(update_fields=['reset_completed_at', 'reset_completed_ip'])
 
     def __str__(self):
-        return f"Password Reset: {self.user.username} ({self.status})"
+        username = self.user.username if self.user else f"Deleted User #{self.user_id}"
+        return f"Password Reset: {username} ({self.status})"
 
 
 def default_category_daily_limits():

@@ -4218,18 +4218,19 @@ class BatchTimelineTests(APITestCase):
         self.assertEqual(data["summary"]["grand_total_tokens"], 250)
 
     def test_patch_batch_timeline_schedule(self):
+        target_date = timezone.localdate() + timedelta(days=7)
         resp = self.client.patch("/api/admin/tokens/batch-timeline/schedule/", {
-            "scheduled_date": "2026-11-25",
+            "scheduled_date": target_date.isoformat(),
             "scheduled_time": "14:30"
         })
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         data = resp.data
-        self.assertEqual(data["scheduled_date"], "2026-11-25")
+        self.assertEqual(data["scheduled_date"], target_date.isoformat())
         self.assertEqual(data["scheduled_time"], "14:30")
         schedule = MonthlyAllocationSchedule.objects.get(id=data["batch_id"])
-        self.assertEqual(schedule.cycle_date.isoformat(), "2026-11-25")
-        self.assertEqual(schedule.cycle_month.isoformat(), "2026-11-01")
-        self.assertIn("November 2026", schedule.batch_name)
+        self.assertEqual(schedule.cycle_date, target_date)
+        self.assertEqual(schedule.cycle_month, target_date.replace(day=1))
+        self.assertIn(target_date.strftime("%B %Y"), schedule.batch_name)
 
     def test_workspace_activates_reminder_within_lead_time(self):
         run_at = timezone.now() + timedelta(hours=13)
