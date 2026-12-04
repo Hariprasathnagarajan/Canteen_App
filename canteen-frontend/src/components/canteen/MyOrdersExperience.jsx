@@ -4,7 +4,7 @@ import { toast } from 'react-toastify';
 import OrderCard, { normalizeOrderStatus } from './OrderCard';
 import EmptyState from './EmptyState';
 import { useAuth } from '../../context/AuthContext';
-import { subscribeToOrderUpdates } from '../../utils/orderSync';
+import { useMenuAndOrderSocket } from '../../utils/orderSync';
 
 const IN_PROGRESS_STATUSES = ['pending', 'preparing', 'ready'];
 
@@ -24,10 +24,10 @@ export default function MyOrdersExperience({ api }) {
   const [range, setRange] = useState('today'); // 'today' | 'all'
   const { user, updateUser } = useAuth();
 
-  const fetchOrders = useCallback(async (isSilent = false) => {
+  const fetchOrders = useCallback(async (isSilent = false, signal) => {
     if (!isSilent) setSyncing(true);
     try {
-      const res = await api.getOrders();
+      const res = await api.getOrders({ signal });
       setOrders(res.data);
       if (res.data?.tokens_balance !== undefined && updateUser) {
         const balance = res.data.tokens_balance;
@@ -39,56 +39,58 @@ export default function MyOrdersExperience({ api }) {
         }));
       }
     } catch (err) {
-      if (!isSilent) {
+      if (!signal?.aborted && err.code !== 'ERR_CANCELED' && !isSilent) {
         toast.error('Could not load orders');
       }
     } finally {
-      setLoading(false);
-      setSyncing(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+        setSyncing(false);
+      }
     }
   }, [api, updateUser]);
 
   // Initial load
   useEffect(() => {
-    fetchOrders(false);
+    const controller = new AbortController();
+    fetchOrders(false, controller.signal);
+    return () => controller.abort();
   }, [fetchOrders]);
 
-  // Real-time synchronization via WebSocket / BroadcastChannel
-  useEffect(() => {
-    const unsubscribe = subscribeToOrderUpdates((event) => {
-      const action = event?.action || '';
-      const isOrderEvent = event?.type === 'order_update' || event?.type === 'order_updated'
-        || action.startsWith('order_') || action === 'status_changed';
-      if (!isOrderEvent) return;
+  const handleOrderUpdate = useCallback((event) => {
+    const action = event?.action || '';
+    const orderRef = event.order_number || event.data?.orderId || event.order_id || '';
+    const messages = {
+      order_accepted: { type: 'success', text: `🎉 Order #${orderRef} accepted!`, icon: '🍽️' },
+      order_approved: { type: 'success', text: `🎉 Order #${orderRef} accepted!`, icon: '🍽️' },
+      order_preparing: { type: 'info', text: `👨‍🍳 Order #${orderRef} is being prepared.`, icon: '🔥' },
+      order_ready: { type: 'info', text: `🔔 Order #${orderRef} is ready for pickup.`, icon: '🍽️' },
+      order_completed: { type: 'info', text: `✅ Order #${orderRef} is completed!`, icon: '✨' },
+      order_declined: { type: 'error', text: `❌ Order #${orderRef} was declined. Tokens refunded.`, icon: '↩️' },
+      order_cancelled: { type: 'error', text: `↩️ Order #${orderRef} was cancelled. Tokens refunded.`, icon: '↩️' },
+    };
+    const message = messages[action];
+    if (message) toast[message.type](message.text, { icon: message.icon });
 
-      const orderRef = event.order_number || event.data?.orderId || event.order_id || '';
-      const messages = {
-        order_accepted: { type: 'success', text: `🎉 Order #${orderRef} accepted!`, icon: '🍽️' },
-        order_approved: { type: 'success', text: `🎉 Order #${orderRef} accepted!`, icon: '🍽️' },
-        order_preparing: { type: 'info', text: `👨‍🍳 Order #${orderRef} is being prepared.`, icon: '🔥' },
-        order_ready: { type: 'info', text: `🔔 Order #${orderRef} is ready for pickup.`, icon: '🍽️' },
-        order_completed: { type: 'info', text: `✅ Order #${orderRef} is completed!`, icon: '✨' },
-        order_declined: { type: 'error', text: `❌ Order #${orderRef} was declined. Tokens refunded.`, icon: '↩️' },
-        order_cancelled: { type: 'error', text: `↩️ Order #${orderRef} was cancelled. Tokens refunded.`, icon: '↩️' },
-      };
-      const message = messages[action];
-      if (message) {
-        toast[message.type](message.text, { icon: message.icon });
-      }
-      fetchOrders(true);
-    });
+    const balance = event.wallet?.monthly_tokens ?? event.data?.wallet?.monthly_tokens;
+    if (balance !== undefined && updateUser) {
+      updateUser((previous) => ({
+        ...previous,
+        tokens: balance,
+        monthly_tokens: balance,
+        tokens_remaining: balance,
+        diner_profile: previous?.diner_profile
+          ? { ...previous.diner_profile, monthly_tokens: balance }
+          : previous?.diner_profile,
+      }));
+    }
+    fetchOrders(true);
+  }, [fetchOrders, updateUser]);
 
-    return unsubscribe;
-  }, [fetchOrders]);
-
-  // Periodic polling fallback: every 5 seconds
-  useEffect(() => {
-    const timer = setInterval(() => {
-      fetchOrders(true);
-    }, 5000);
-
-    return () => clearInterval(timer);
-  }, [fetchOrders]);
+  useMenuAndOrderSocket({
+    enabled: Boolean(user?.id),
+    onOrderUpdate: handleOrderUpdate,
+  });
 
   const today = orders?.today_orders || [];
   const past = orders?.past_orders || [];

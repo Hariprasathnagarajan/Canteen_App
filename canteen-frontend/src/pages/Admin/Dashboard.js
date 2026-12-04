@@ -58,12 +58,12 @@ const AdminDashboard = () => {
     cycleStatus: 'unscheduled',
   });
 
-  const loadDashboard = useCallback(async (isManualRefresh = false) => {
+  const loadDashboard = useCallback(async (isManualRefresh = false, signal) => {
     try {
       if (isManualRefresh) setRefreshing(true);
       else setLoading(true);
 
-      const statsRes = await adminAPI.getDashboardStats();
+      const statsRes = await adminAPI.getDashboardStats({ signal });
 
       if (statsRes?.data) {
         const d = statsRes.data;
@@ -79,16 +79,21 @@ const AdminDashboard = () => {
 
       }
     } catch (err) {
+      if (signal?.aborted || err.code === 'ERR_CANCELED') return;
       console.error('Failed to load executive dashboard:', err);
       toast.error('Failed to load dashboard data. Please try again.');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    loadDashboard();
+    const controller = new AbortController();
+    loadDashboard(false, controller.signal);
+    return () => controller.abort();
   }, [loadDashboard]);
 
   const quickActions = [

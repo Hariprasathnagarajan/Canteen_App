@@ -1,22 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { subscribeToRealtimeEvents } from '../utils/orderSync';
+import { useMenuAndOrderSocket } from '../utils/orderSync';
 
-// In-memory stale-while-revalidate cache
 const resourceCache = new Map();
+const MENU_EVENTS = new Set(['menu_updated', 'menu']);
+const ORDER_EVENTS = new Set(['order_updated', 'orders']);
 
-/**
- * Custom React hook for real-time resource synchronization.
- *
- * @param {Object} options
- * @param {Function} options.fetcher - Async function returning data
- * @param {Array<string>|string} options.eventTypes - Real-time event types to listen for
- * @param {Array} [options.deps=[]] - Dependency array to trigger refetch
- * @param {string} [options.cacheKey] - Optional explicit cache key
- * @param {boolean} [options.enabled=true] - Whether fetching is active
- * @param {number} [options.debounceMs=150] - Debounce interval for rapid WS bursts
- *
- * @returns {{ data: any, loading: boolean, error: any, refetch: Function, setData: Function }}
- */
 export function useRealtimeResource({
   fetcher,
   eventTypes = [],
@@ -26,14 +14,11 @@ export function useRealtimeResource({
   debounceMs = 150,
 }) {
   const resolvedCacheKey = cacheKey || (deps.length ? JSON.stringify(deps) : null);
-  const cachedData = resolvedCacheKey && resourceCache.has(resolvedCacheKey)
-    ? resourceCache.get(resolvedCacheKey)
-    : null;
-
-  const [data, setData] = useState(cachedData);
-  const [loading, setLoading] = useState(!cachedData && enabled);
+  const initialData = resolvedCacheKey ? resourceCache.get(resolvedCacheKey) : undefined;
+  const hasInitialCache = useRef(initialData !== undefined).current;
+  const [data, setData] = useState(initialData ?? null);
+  const [loading, setLoading] = useState(!hasInitialCache && enabled);
   const [error, setError] = useState(null);
-
   const activeAbortRef = useRef(null);
   const debounceTimerRef = useRef(null);
   const isMountedRef = useRef(true);
@@ -45,86 +30,52 @@ export function useRealtimeResource({
 
   const executeFetch = useCallback(async (isBackground = false) => {
     if (!enabled) return;
-
-    // Abort pending in-flight request
-    if (activeAbortRef.current) {
-      activeAbortRef.current.abort();
-    }
+    activeAbortRef.current?.abort();
     const controller = new AbortController();
     activeAbortRef.current = controller;
 
-    if (!isBackground && !cachedData) {
-      setLoading(true);
-    }
+    if (!isBackground && !hasInitialCache) setLoading(true);
     setError(null);
-
     try {
       const result = await fetcherRef.current({ signal: controller.signal });
       if (!isMountedRef.current || controller.signal.aborted) return;
-
       const payload = result?.data ?? result;
       setData(payload);
-      if (resolvedCacheKey) {
-        resourceCache.set(resolvedCacheKey, payload);
-      }
-      setError(null);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      if (isMountedRef.current) {
-        setError(err);
-      }
+      if (resolvedCacheKey) resourceCache.set(resolvedCacheKey, payload);
+    } catch (requestError) {
+      if (!controller.signal.aborted && isMountedRef.current) setError(requestError);
     } finally {
-      if (isMountedRef.current && !controller.signal.aborted) {
-        setLoading(false);
-      }
+      if (isMountedRef.current && !controller.signal.aborted) setLoading(false);
     }
-  }, [enabled, resolvedCacheKey, cachedData]);
+  }, [enabled, hasInitialCache, resolvedCacheKey]);
 
-  // Initial fetch and on deps change
   useEffect(() => {
     isMountedRef.current = true;
-    executeFetch(Boolean(cachedData));
-
+    executeFetch(hasInitialCache);
     return () => {
       isMountedRef.current = false;
-      if (activeAbortRef.current) {
-        activeAbortRef.current.abort();
-      }
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
+      activeAbortRef.current?.abort();
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
-  }, deps); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [executeFetch, hasInitialCache]);
 
-  // Real-time WebSocket event subscription
-  useEffect(() => {
-    if (!enabled || !eventTypes || (Array.isArray(eventTypes) && !eventTypes.length)) return undefined;
+  const normalizedEvents = (Array.isArray(eventTypes) ? eventTypes : [eventTypes])
+    .map((eventType) => String(eventType).toLowerCase());
+  const listensToMenu = normalizedEvents.some((eventType) => MENU_EVENTS.has(eventType));
+  const listensToOrders = normalizedEvents.some((eventType) => ORDER_EVENTS.has(eventType));
 
-    const handleRealtimeEvent = () => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
-      debounceTimerRef.current = setTimeout(() => {
-        executeFetch(true);
-      }, debounceMs);
-    };
+  const scheduleRefetch = useCallback(() => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    debounceTimerRef.current = setTimeout(() => executeFetch(true), debounceMs);
+  }, [debounceMs, executeFetch]);
 
-    const unsubscribe = subscribeToRealtimeEvents(eventTypes, handleRealtimeEvent);
-    return () => {
-      unsubscribe();
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
-    };
-  }, [enabled, JSON.stringify(eventTypes), executeFetch, debounceMs]); // eslint-disable-line react-hooks/exhaustive-deps
+  useMenuAndOrderSocket({
+    enabled: enabled && (listensToMenu || listensToOrders),
+    onMenuUpdate: listensToMenu ? scheduleRefetch : undefined,
+    onOrderUpdate: listensToOrders ? scheduleRefetch : undefined,
+  });
 
-  return {
-    data,
-    loading,
-    error,
-    refetch: executeFetch,
-    setData,
-  };
+  return { data, loading, error, refetch: executeFetch, setData };
 }
 
 export default useRealtimeResource;

@@ -614,11 +614,6 @@ def distribute_approved_monthly_tokens(admin_user, custom_quotas=None, target_da
             diner.last_token_reset = cycle_month  # cycle marker
             diner.save(update_fields=['monthly_tokens', 'last_token_reset'])
 
-            try:
-                broadcast_diner_wallet_update(diner, credited_tokens=tokens_to_assign, reason=f"Monthly Token Allocation ({month_name})")
-            except Exception:
-                pass
-
             total_distributed += tokens_to_assign
             updated_users += 1
             if shift in details:
@@ -1232,20 +1227,6 @@ def _credit_direct_diners(diners, tokens_per_user, triggered_by=None, cycle_date
     return credited, now_dt
 
 
-def _broadcast_direct_wallet_updates(diners, tokens_per_user, notes):
-    import logging
-    logger = logging.getLogger(__name__)
-    for diner in diners:
-        try:
-            broadcast_diner_wallet_update(
-                diner=diner,
-                credited_tokens=tokens_per_user,
-                reason=notes,
-            )
-        except Exception as exc:
-            logger.debug("Could not broadcast wallet update for diner %s: %s", diner.id, exc)
-
-
 def allocate_direct_tokens(
     admin_user,
     office_id=None,
@@ -1358,8 +1339,6 @@ def allocate_direct_tokens(
                 'event_type': 'allocated',
             },
         )
-        transaction.on_commit(lambda: _broadcast_direct_wallet_updates(credited, tokens, notes))
-
     return {
         'status': 'completed',
         'users_impacted': len(credited),
@@ -1429,8 +1408,6 @@ def execute_direct_allocation_batch(batch_id, triggered_by=None):
                 'event_type': 'allocated',
             },
         )
-        transaction.on_commit(lambda: _broadcast_direct_wallet_updates(credited, tokens, notes))
-
     return {
         'status': 'completed',
         'users_impacted': len(credited),
@@ -1644,7 +1621,6 @@ def serialize_grouped_batch(batch):
 def create_grouped_batch(admin_user, office_id, scheduled_datetime, rules):
     normalized = [normalize_grouped_rule(rule, fallback_office_id=office_id, is_super_admin=False) for rule in rules]
     plan = compute_grouped_plan(normalized)
-    from .ws_events import broadcast_batch_event
 
     with transaction.atomic():
         batch = MonthlyAllocationSchedule.objects.create(
@@ -1692,11 +1668,6 @@ def create_grouped_batch(admin_user, office_id, scheduled_datetime, rules):
             'planned_total_tokens': plan['planned_total_tokens'],
         },
     )
-    broadcast_batch_event('batch_created', batch, {
-        'allocation_kind': 'rule',
-        'action': 'group_created',
-        'matched_users_count': plan['matched_users_count'],
-    })
     return serialize_grouped_batch(batch)
 
 
@@ -1705,7 +1676,6 @@ def update_grouped_batch(admin_user, batch, office_id, scheduled_datetime, rules
         raise ValueError('Only scheduled or locked batches can be edited.')
     normalized = [normalize_grouped_rule(rule, fallback_office_id=office_id, is_super_admin=False) for rule in rules]
     plan = compute_grouped_plan(normalized)
-    from .ws_events import broadcast_batch_event
 
     with transaction.atomic():
         batch.office_id = office_id
@@ -1768,18 +1738,12 @@ def update_grouped_batch(admin_user, batch, office_id, scheduled_datetime, rules
             'planned_total_tokens': plan['planned_total_tokens'],
         },
     )
-    broadcast_batch_event('batch_updated', batch, {
-        'allocation_kind': 'rule',
-        'action': 'group_updated',
-        'matched_users_count': plan['matched_users_count'],
-    })
     return serialize_grouped_batch(batch)
 
 
 def cancel_grouped_batch(admin_user, batch):
     if batch.status not in ('scheduled', 'locked'):
         raise ValueError('Only scheduled or locked batches can be cancelled.')
-    from .ws_events import broadcast_batch_event
 
     batch.status = 'cancelled'
     batch.updated_by = admin_user
@@ -1796,10 +1760,6 @@ def cancel_grouped_batch(admin_user, batch):
             'action': 'group_cancelled',
         },
     )
-    broadcast_batch_event('batch_cancelled', batch, {
-        'allocation_kind': 'rule',
-        'action': 'group_cancelled',
-    })
     return serialize_grouped_batch(batch)
 
 
@@ -1953,64 +1913,6 @@ def get_diner_wallet_metrics(diner):
     }
 
 
-def broadcast_diner_wallet_update(diner, credited_tokens=0, reason="Token Allocation"):
-    """
-    Broadcasts real-time wallet update to the diner's personal channel group.
-    """
-    import logging
-    from channels.layers import get_channel_layer
-    from asgiref.sync import async_to_sync
-    from .ws_events import broadcast_token_event
-
-    logger = logging.getLogger(__name__)
-
-    try:
-        diner.refresh_from_db()
-    except Exception:
-        pass
-
-    metrics = get_diner_wallet_metrics(diner)
-    channel_layer = get_channel_layer()
-
-    payload = {
-        "type": "wallet_updated",
-        "user_id": diner.auth_user_id,
-        "monthly_tokens": metrics['monthly_tokens'],
-        "credited_tokens": credited_tokens,
-        "reason": reason,
-        "daily_limit": metrics['daily_limit'],
-        "tokens_used_today": metrics['tokens_used_today'],
-        "daily_remaining": metrics['daily_remaining'],
-        "category_limits": metrics['category_limits'],
-        "category_usage": metrics['category_usage'],
-        "category_remaining": metrics['category_remaining'],
-    }
-
-    if channel_layer:
-        groups = {f"user_{diner.auth_user_id}"}
-        if getattr(diner, 'badge_id', None):
-            groups.add(f"user_{diner.badge_id}")
-        if getattr(diner.auth_user, 'user_id', None):
-            groups.add(f"user_{diner.auth_user.user_id}")
-        for grp in groups:
-            try:
-                async_to_sync(channel_layer.group_send)(
-                    grp,
-                    payload
-                )
-            except Exception as e:
-                logger.debug(f"Failed to broadcast wallet update to {grp}: {e}")
-
-    try:
-        broadcast_token_event(
-            user_id=diner.auth_user_id,
-            balance=metrics['monthly_tokens'],
-            action='wallet_update',
-        )
-    except Exception as e:
-        logger.debug(f"Legacy broadcast_token_event error: {e}")
-
-
 def execute_allocation_batch(batch_id, triggered_by=None):
     """
     Reusable atomic function to execute a MonthlyAllocationSchedule batch.
@@ -2021,12 +1923,7 @@ def execute_allocation_batch(batch_id, triggered_by=None):
     - Deducts leave adjustments if any
     - Updates diner monthly tokens (carryover or reset)
     - Records TokenDistribution and FinancialTransaction
-    - Broadcasts websocket events
     """
-    from .ws_events import broadcast_token_event
-    import logging
-    logger = logging.getLogger(__name__)
-
     kind = MonthlyAllocationSchedule.objects.filter(pk=batch_id).values_list('allocation_kind', flat=True).first()
     if kind == 'direct':
         return execute_direct_allocation_batch(batch_id, triggered_by=triggered_by)
@@ -2193,17 +2090,6 @@ def execute_allocation_batch(batch_id, triggered_by=None):
                 'billing_cycle_start': str(cycle_date),
             }
         )
-
-    # Broadcast websocket wallet updates
-    for diner, final_tokens, _ in user_allocations:
-        try:
-            broadcast_diner_wallet_update(
-                diner=diner,
-                credited_tokens=final_tokens,
-                reason=f"Monthly Token Allocation ({batch.batch_name})"
-            )
-        except Exception as e:
-            logger.debug(f"Could not broadcast wallet update for diner {diner.id}: {e}")
 
     return {
         "status": "completed",

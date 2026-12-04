@@ -27,7 +27,6 @@ from rest_framework.throttling import AnonRateThrottle, ScopedRateThrottle
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
-from .ws_events import broadcast_claim_event, broadcast_menu_event, broadcast_order_event
 
 
 class AuthAttemptThrottle(AnonRateThrottle):
@@ -323,7 +322,6 @@ class GroceryClaimRequestViewSet(viewsets.ModelViewSet):
                 'requested_amount_inr': str(instance.requested_amount_inr)
             }
         )
-        transaction.on_commit(lambda: broadcast_claim_event('claim_submitted', instance))
 
     def create(self, request, *args, **kwargs):
         if request.user.role not in ['staff_admin', 'super_admin']:
@@ -399,7 +397,6 @@ class GroceryClaimRequestViewSet(viewsets.ModelViewSet):
                 'remarks': claim.finance_remarks
             }
         )
-        transaction.on_commit(lambda: broadcast_claim_event(f"claim_{outcome}", claim, {'status': claim.status}))
         return Response(GroceryClaimRequestSerializer(claim, context={'request': request}).data)
 
     @action(detail=True, methods=['post', 'patch'], url_path='mark-paid')
@@ -480,10 +477,6 @@ class GroceryClaimRequestViewSet(viewsets.ModelViewSet):
                 'amount_inr': str(claim.total_amount_inr)
             }
         )
-        transaction.on_commit(lambda: broadcast_claim_event('claim_paid', claim, {
-            'status': claim.status,
-            'payment_reference': payment_reference,
-        }))
         return Response(GroceryClaimRequestSerializer(claim, context={'request': request}).data)
 
     @action(detail=True, methods=['post', 'patch'], url_path='disburse')
@@ -514,7 +507,6 @@ from .token_service import (
     allocate_direct_tokens,
     execute_direct_allocation_batch,
     cancel_direct_allocation_batch,
-    broadcast_diner_wallet_update,
     compute_grouped_plan,
     create_grouped_batch,
     update_grouped_batch,
@@ -2215,12 +2207,10 @@ class StaffMenuViewSet(viewsets.ModelViewSet):
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
     def perform_create(self, serializer):
-        instance = serializer.save()
-        transaction.on_commit(lambda: broadcast_menu_event('menu_item_created', instance))
+        serializer.save()
 
     def perform_update(self, serializer):
-        instance = serializer.save()
-        transaction.on_commit(lambda: broadcast_menu_event('menu_item_updated', instance))
+        serializer.save()
 
     def perform_destroy(self, instance):
         # Non-destructive soft-delete
@@ -2228,7 +2218,6 @@ class StaffMenuViewSet(viewsets.ModelViewSet):
         instance.deleted_at = timezone.now()
         instance.is_available = False
         instance.save(update_fields=['is_deleted', 'deleted_at', 'is_available'])
-        transaction.on_commit(lambda: broadcast_menu_event('menu_item_deleted', instance))
 
     @action(detail=True, methods=['post'], url_path='restore')
     def restore(self, request, pk=None):
@@ -2244,7 +2233,6 @@ class StaffMenuViewSet(viewsets.ModelViewSet):
         item.deleted_at = None
         item.is_available = True
         item.save(update_fields=['is_deleted', 'deleted_at', 'is_available'])
-        transaction.on_commit(lambda: broadcast_menu_event('menu_item_restored', item))
         return Response(MenuItemSerializer(item).data, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['post'], url_path='bulk-import')
@@ -2327,9 +2315,6 @@ class StaffMenuViewSet(viewsets.ModelViewSet):
             except Exception as exc:
                 errors.append(f'Row {index}: {exc}')
 
-        transaction.on_commit(lambda: broadcast_menu_event(
-            'menu_item_bulk_import', user_office, {'office_id': user_office.id}
-        ))
         return Response({
             'status': 'success',
             'created': created_count,
@@ -2485,9 +2470,6 @@ class StaffMenuViewSet(viewsets.ModelViewSet):
                     MenuItem.objects.create(**kwargs)
                     created_count += 1
 
-        transaction.on_commit(lambda: broadcast_menu_event(
-            'menu_item_bulk_import', user_office, {'office_id': user_office.id}
-        ))
         return Response({
             'status': 'success',
             'created': created_count,
@@ -2640,22 +2622,6 @@ class StaffOrderViewSet(viewsets.ModelViewSet):
 
             order.status = canonical_status
             order.save(update_fields=['status', 'accepted_by', 'updated_at'])
-
-            if refunded:
-                diner = order.diner
-                if not diner and order.user_id:
-                    diner = getattr(order.user, 'diner_profile', None)
-                if diner:
-                    transaction.on_commit(lambda: broadcast_diner_wallet_update(
-                        diner,
-                        credited_tokens=order.total_tokens,
-                        reason=f'Refund for declined Order #{order.formatted_order_number}',
-                    ))
-            transaction.on_commit(lambda: broadcast_order_event(
-                f'order_{canonical_status}',
-                order,
-                {'office_id': order.office_id, 'refunded': refunded},
-            ))
 
             serializer = self.get_serializer(order)
             data = dict(serializer.data)
@@ -2995,17 +2961,6 @@ def _process_order_placement(request):
             },
         )
 
-        transaction.on_commit(lambda: broadcast_order_event(
-            'order_created',
-            order,
-            {'office_id': order.office_id},
-        ))
-        transaction.on_commit(lambda: broadcast_diner_wallet_update(
-            diner,
-            credited_tokens=0,
-            reason=f"Order #{order.formatted_order_number} placed (-{total_tokens_needed} tk)",
-        ))
-
         serializer = OrderSerializer(order)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
@@ -3210,11 +3165,6 @@ def _allocate_shift_tokens(shift, token_amount, cycle_start, admin_user=None):
         diner.monthly_tokens = token_amount
         diner.last_token_reset = cycle_start
         diner.save(update_fields=['monthly_tokens', 'last_token_reset'])
-        try:
-            from .token_service import broadcast_diner_wallet_update
-            broadcast_diner_wallet_update(diner, credited_tokens=token_amount, reason=f"Manual Allocation ({shift} shift)")
-        except Exception:
-            pass
         updated += 1
     return updated
 
@@ -6227,18 +6177,6 @@ def cancel_order_view(request, order_id):
         if not diner and order.user_id:
             diner = getattr(order.user, 'diner_profile', None)
 
-    if refunded and diner:
-        broadcast_diner_wallet_update(
-            diner,
-            credited_tokens=order.total_tokens,
-            reason=f"Refund for cancelled Order #{order.formatted_order_number}",
-        )
-    broadcast_order_event(
-        'order_cancelled',
-        order,
-        {'office_id': order.office_id, 'refunded': refunded, 'reason': reason},
-    )
-
     return Response({
         'status': 'cancelled',
         'message': f'Order #{order.id} has been cancelled successfully. {order.total_tokens} tokens have been refunded.',
@@ -6374,9 +6312,6 @@ def _top_up_diner(request, diner_id, response_status=status.HTTP_200_OK):
                 'billing_cycle_start': str(cycle_start),
             }
         )
-
-    from .token_service import broadcast_diner_wallet_update
-    broadcast_diner_wallet_update(diner, credited_tokens=amount, reason=f"Ad-hoc Top-Up of {amount} tk")
 
     return Response({
         'status': 'success',
@@ -9262,7 +9197,6 @@ def token_allocation_preview_view(request):
 @permission_classes([IsAdminOrSuperAdmin])
 def token_allocate_direct_view(request):
     """One-step allocation: credit now or persist an exact-rule future schedule."""
-    from .ws_events import broadcast_batch_event
 
     office_id = request.data.get('office_id', 'all')
     if not (request.user.is_superuser or request.user.role == 'super_admin'):
@@ -9305,12 +9239,6 @@ def token_allocate_direct_view(request):
     except ValueError as exc:
         return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-    broadcast_batch_event('allocation_created', None, {
-        'allocation_kind': 'direct',
-        'mode': mode,
-        'office_id': office_id,
-        'result': result,
-    })
     return Response(result, status=status.HTTP_200_OK)
 
 

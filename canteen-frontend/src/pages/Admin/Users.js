@@ -1,7 +1,8 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { Plus, Edit2, Trash2, Save, X, UserCheck, Search, CreditCard, KeyRound, Loader2, Check, Clock, ShieldCheck, AlertCircle, RefreshCw, Upload, RotateCcw, History, Building2, UtensilsCrossed, Users, Coins, Layers } from 'lucide-react';
 import { adminAPI } from '../../utils/api';
 import { useAuth } from '../../context/AuthContext';
+import { useOffice } from '../../context/OfficeContext';
 import { toast } from 'react-toastify';
 import BulkUploadPanel from '../../components/BulkUploadPanel';
 import EmptyState from '../../components/canteen/EmptyState';
@@ -202,12 +203,12 @@ const UserForm = ({ formData, setFormData, handleSubmit, resetForm, editingUser,
 
 const LegacyAdminUsers = () => {
   const { user: currentUser } = useAuth();
+  const { offices } = useOffice();
   const isStaffAdmin = currentUser?.role === 'staff_admin';
   const isSuperAdmin = currentUser?.role === 'super_admin' || Boolean(currentUser?.is_superuser);
   const canManagePasswordResets = ['admin', 'super_admin'].includes(currentUser?.role) || Boolean(currentUser?.is_superuser);
 
   const [users, setUsers] = useState([]);
-  const [offices, setOffices] = useState([]);
   const [entities, setEntities] = useState([]);
   const [roleOptions, setRoleOptions] = useState([]);
   const [workShiftOptions, setWorkShiftOptions] = useState([]);
@@ -242,45 +243,51 @@ const LegacyAdminUsers = () => {
     entity_id: '',
   });
 
-  const fetchUsers = useCallback(async () => {
+  const fetchUsers = useCallback(async (signal) => {
     try {
-      const response = await adminAPI.getUsers();
+      const response = await adminAPI.getUsers({ signal });
       setUsers(response.data.results || response.data);
     } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
       console.error('Error fetching users:', error);
       toast.error('Could not load users. Please refresh the page.');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
-  const fetchOfficesAndEntities = useCallback(async () => {
+  const fetchOfficesAndEntities = useCallback(async (signal) => {
     try {
-      const { data } = await adminAPI.getFilterOptions();
-      setOffices(data?.offices || []);
+      const { data } = await adminAPI.getFilterOptions({ signal });
+      if (signal?.aborted) return;
       setEntities(data?.entities || []);
       setRoleOptions(data?.roles || []);
       setWorkShiftOptions(data?.work_shifts || []);
     } catch (err) {
-      console.error('Failed to load offices and entities:', err);
+      if (!signal?.aborted && err.code !== 'ERR_CANCELED') {
+        console.error('Failed to load offices and entities:', err);
+      }
     }
   }, []);
 
   useEffect(() => {
-    fetchUsers();
-    fetchOfficesAndEntities();
+    const controller = new AbortController();
+    fetchUsers(controller.signal);
+    fetchOfficesAndEntities(controller.signal);
+    return () => controller.abort();
   }, [fetchUsers, fetchOfficesAndEntities]);
 
-  const fetchDeletedUsers = useCallback(async () => {
+  const fetchDeletedUsers = useCallback(async (signal) => {
     setLoadingDeleted(true);
     try {
-      const response = await adminAPI.getDeletedUsers();
+      const response = await adminAPI.getDeletedUsers({ signal });
       setDeletedUsers(response.data.results || response.data);
     } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
       console.error('Error fetching deleted users:', error);
       toast.error('Could not load deleted users. Please refresh the page.');
     } finally {
-      setLoadingDeleted(false);
+      if (!signal?.aborted) setLoadingDeleted(false);
     }
   }, []);
 
@@ -459,18 +466,17 @@ const handleSubmit = async (e) => {
   const [loadingRequests, setLoadingRequests] = useState(false);
   const [processingRequestId, setProcessingRequestId] = useState(null);
   const [resetRequestsError, setResetRequestsError] = useState('');
-  const resetRequestsInFlightRef = useRef(false);
-
-  const fetchResetRequests = useCallback(async ({ silent = false } = {}) => {
+  const fetchResetRequests = useCallback(async ({ silent = false, signal } = {}) => {
     // Only system admins can view reset requests (the API is admin-only).
-    if (!canManagePasswordResets || resetRequestsInFlightRef.current) return;
-    resetRequestsInFlightRef.current = true;
+    if (!canManagePasswordResets) return;
     setLoadingRequests(true);
     setResetRequestsError('');
     try {
-      const res = await adminAPI.getPasswordResetRequests();
+      const res = await adminAPI.getPasswordResetRequests({ signal });
+      if (signal?.aborted) return;
       setResetRequests(res.data.results || res.data || []);
     } catch (err) {
+      if (signal?.aborted || err.code === 'ERR_CANCELED') return;
       console.error('Error fetching reset requests:', err);
       const message = err.response?.status === 403
         ? 'Password reset approvals are limited to the system admin.'
@@ -481,8 +487,7 @@ const handleSubmit = async (e) => {
         toast.error(message, { toastId: 'password-reset-requests-error' });
       }
     } finally {
-      resetRequestsInFlightRef.current = false;
-      setLoadingRequests(false);
+      if (!signal?.aborted) setLoadingRequests(false);
     }
   }, [canManagePasswordResets]);
 
@@ -492,7 +497,9 @@ const handleSubmit = async (e) => {
       setResetRequestsError('');
       return;
     }
-    fetchResetRequests({ silent: true });
+    const controller = new AbortController();
+    fetchResetRequests({ silent: true, signal: controller.signal });
+    return () => controller.abort();
   }, [fetchResetRequests, canManagePasswordResets]);
 
   const handleApproveRequest = async (requestId) => {
@@ -549,7 +556,10 @@ const handleSubmit = async (e) => {
   const guestsCount = users.filter(u => u.role === 'guest').length;
 
   useEffect(() => {
-    if (activeTab === 'deleted') fetchDeletedUsers();
+    if (activeTab !== 'deleted') return undefined;
+    const controller = new AbortController();
+    fetchDeletedUsers(controller.signal);
+    return () => controller.abort();
   }, [activeTab, fetchDeletedUsers]);
 
   // Filtered list based on search term

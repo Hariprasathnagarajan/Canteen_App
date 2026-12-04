@@ -24,7 +24,6 @@ import { useOffice } from '../../context/OfficeContext';
 import { downloadAuthenticatedExport } from '../../utils/exportFile';
 import Modal from '../../components/Modal';
 import StatusBadge from '../../components/StatusBadge';
-import { useRealtimeResource } from '../../hooks/useRealtimeResource';
 
 const CLAIM_FILTER_TABS = [
   { id: 'pending', label: 'Pending Approval' },
@@ -66,6 +65,9 @@ export default function FinanceDashboard() {
 
   // Claims state
   const [claimStatusFilter, setClaimStatusFilter] = useState('pending');
+  const [claims, setClaims] = useState([]);
+  const [loadingClaims, setLoadingClaims] = useState(true);
+  const [claimsError, setClaimsError] = useState(null);
 
   // Ledger state
   const [transactions, setTransactions] = useState([]);
@@ -95,35 +97,40 @@ export default function FinanceDashboard() {
   }, [isSuperAdmin, selectedOfficeId]);
 
   // Load KPI overview
-  const loadOverview = useCallback(async () => {
+  const loadOverview = useCallback(async (signal) => {
     setLoadingOverview(true);
     try {
-      const { data } = await financeAPI.getOverview(officeParams);
+      const { data } = await financeAPI.getOverview(officeParams, { signal });
       setOverview(data);
-    } catch {
-      toast.error('Could not load finance KPI metrics.');
+    } catch (error) {
+      if (!signal?.aborted && error.code !== 'ERR_CANCELED') {
+        toast.error('Could not load finance KPI metrics.');
+      }
     } finally {
-      setLoadingOverview(false);
+      if (!signal?.aborted) setLoadingOverview(false);
     }
   }, [officeParams]);
 
-  const fetchClaims = useCallback(async () => {
-    const response = await claimsAPI.list(officeParams);
-    const results = response.data?.results || response.data || [];
-    return Array.isArray(results) ? results : [];
+  const loadClaims = useCallback(async (signal) => {
+    setLoadingClaims(true);
+    try {
+      const response = await claimsAPI.list(officeParams, { signal });
+      const results = response.data?.results || response.data || [];
+      setClaims(Array.isArray(results) ? results : []);
+      setClaimsError(null);
+    } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
+      setClaimsError(error);
+    } finally {
+      if (!signal?.aborted) setLoadingClaims(false);
+    }
   }, [officeParams]);
-  const {
-    data: claimData,
-    loading: loadingClaims,
-    error: claimsError,
-    refetch: loadClaims,
-  } = useRealtimeResource({
-    fetcher: fetchClaims,
-    eventTypes: ['claim_updated'],
-    deps: [fetchClaims],
-    cacheKey: `claims:${user?.id || user?.role}:${selectedOfficeId || 'all'}`,
-  });
-  const claims = Array.isArray(claimData) ? claimData : [];
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadClaims(controller.signal);
+    return () => controller.abort();
+  }, [loadClaims]);
 
   useEffect(() => {
     if (claimsError) {
@@ -132,19 +139,19 @@ export default function FinanceDashboard() {
   }, [claimsError]);
 
   // Load Ledger
-  const loadLedger = useCallback(async () => {
+  const loadLedger = useCallback(async (signal) => {
     setLoadingTransactions(true);
     try {
       const params = { ...officeParams };
       if (ledgerTypeFilter !== 'all') params.transaction_type = ledgerTypeFilter;
       if (ledgerSearch.trim()) params.search = ledgerSearch.trim();
-      const response = await financeAPI.getTransactions(params);
+      const response = await financeAPI.getTransactions(params, { signal });
       const results = response.data?.results || response.data || [];
       setTransactions(Array.isArray(results) ? results : []);
     } catch {
-      toast.error('Could not load financial transactions.');
+      if (!signal?.aborted) toast.error('Could not load financial transactions.');
     } finally {
-      setLoadingTransactions(false);
+      if (!signal?.aborted) setLoadingTransactions(false);
     }
   }, [officeParams, ledgerTypeFilter, ledgerSearch]);
 
@@ -155,13 +162,18 @@ export default function FinanceDashboard() {
   }, [loadOverview, loadClaims, loadLedger, activeView]);
 
   useEffect(() => {
-    loadOverview();
+    const controller = new AbortController();
+    loadOverview(controller.signal);
+    return () => controller.abort();
   }, [loadOverview]);
 
   useEffect(() => {
     if (activeView === 'ledger') {
-      loadLedger();
+      const controller = new AbortController();
+      loadLedger(controller.signal);
+      return () => controller.abort();
     }
+    return undefined;
   }, [activeView, loadLedger]);
 
   // Filtered Claims

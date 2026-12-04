@@ -22,7 +22,7 @@ import { getFoodLineArt } from './FoodLineIcon';
 import CartDock from './CartDock';
 import MenuSkeleton from './MenuSkeleton';
 import EmptyState from './EmptyState';
-import { broadcastOrderEvent, subscribeToMenuUpdates, subscribeToTokenUpdates } from '../../utils/orderSync';
+import { useMenuAndOrderSocket } from '../../utils/orderSync';
 
 const DINER_ROLES = ['employee', 'intern', 'guest'];
 
@@ -59,13 +59,10 @@ export default function MenuExperience({ api, serviceNote }) {
 
   useEffect(() => () => { if (msgTimer.current) clearTimeout(msgTimer.current); }, []);
 
-  const loadData = useCallback(async (isInitial = false) => {
+  const loadData = useCallback(async (isInitial = false, signal) => {
     try {
       if (isInitial) setLoading(true);
-      const [menuRes, userRes] = await Promise.all([
-        api.getMenu(),
-        api.getProfile().catch(() => null),
-      ]);
+      const menuRes = await api.getMenu({ signal });
       if (menuRes?.data) {
         const items = Array.isArray(menuRes.data.results)
           ? menuRes.data.results
@@ -75,33 +72,40 @@ export default function MenuExperience({ api, serviceNote }) {
           : items;
         setMenuItems(scopedItems);
       }
-      if (userRes?.data && updateUser) updateUser(userRes.data);
     } catch (err) {
-      showMessage('Could not fetch the menu. Check connection.', 'error');
+      if (!signal?.aborted && err.code !== 'ERR_CANCELED') {
+        showMessage('Could not fetch the menu. Check connection.', 'error');
+      }
     } finally {
-      if (isInitial) setLoading(false);
+      if (isInitial && !signal?.aborted) setLoading(false);
     }
-  }, [api, updateUser, showMessage, dinerOfficeId]);
+  }, [api, showMessage, dinerOfficeId]);
 
   useEffect(() => {
-    loadData(true);
-    const id = setInterval(() => loadData(false), 20000);
-    return () => clearInterval(id);
+    const controller = new AbortController();
+    loadData(true, controller.signal);
+    return () => controller.abort();
   }, [loadData]);
 
-  // Real-time synchronization via WebSocket for Menu updates & Token updates
-  useEffect(() => {
-    const unsubMenu = subscribeToMenuUpdates(() => {
-      loadData(false);
-    });
-    const unsubToken = subscribeToTokenUpdates(() => {
-      loadData(false);
-    });
-    return () => {
-      unsubMenu();
-      unsubToken();
-    };
-  }, [loadData]);
+  const handleOrderUpdate = useCallback((event) => {
+    const wallet = event?.wallet || event?.data?.wallet;
+    if (wallet?.monthly_tokens === undefined || !updateUser) return;
+    updateUser((previous) => ({
+      ...previous,
+      tokens: wallet.monthly_tokens,
+      monthly_tokens: wallet.monthly_tokens,
+      tokens_remaining: wallet.monthly_tokens,
+      diner_profile: previous?.diner_profile
+        ? { ...previous.diner_profile, monthly_tokens: wallet.monthly_tokens }
+        : previous?.diner_profile,
+    }));
+  }, [updateUser]);
+
+  useMenuAndOrderSocket({
+    enabled: Boolean(user?.id && isDiner),
+    onMenuUpdate: () => loadData(false),
+    onOrderUpdate: handleOrderUpdate,
+  });
 
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [dietFilter, setDietFilter] = useState('all');
@@ -238,12 +242,6 @@ export default function MenuExperience({ api, serviceNote }) {
           id: orderData.id,
           total_tokens: orderData.total_tokens || currentTotal,
           itemsCount: currentCount,
-        });
-
-        // Broadcast order placement in real time via WebSockets
-        broadcastOrderEvent('order_created', {
-          id: orderData.id,
-          total_tokens: orderData.total_tokens || currentTotal,
         });
 
         showMessage('Order placed successfully!', 'success');

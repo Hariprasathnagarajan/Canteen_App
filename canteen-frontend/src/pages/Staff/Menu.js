@@ -9,7 +9,7 @@ import EmptyState from '../../components/canteen/EmptyState';
 import MenuSkeleton from '../../components/canteen/MenuSkeleton';
 import VegBadge from '../../components/canteen/VegBadge';
 import Modal from '../../components/Modal';
-import { subscribeToMenuUpdates, broadcastMenuEvent } from '../../utils/orderSync';
+import { useMenuAndOrderSocket } from '../../utils/orderSync';
 import { useOffice } from '../../context/OfficeContext';
 
 const MENU_TEMPLATE_CSV = [
@@ -256,43 +256,46 @@ const StaffMenu = () => {
   });
   const [bulkOfficeId, setBulkOfficeId] = useState(initialOfficeId);
 
-  const fetchMenu = useCallback(async () => {
+  const fetchMenu = useCallback(async (signal) => {
     try {
       const params = selectedOfficeId !== 'all' ? { office_id: selectedOfficeId } : {};
-      const response = await staffAPI.getMenu(params);
+      const response = await staffAPI.getMenu(params, { signal });
+      if (signal?.aborted) return;
       setMenuItems(response.data.results || response.data);
     } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
       console.error('Error fetching menu:', error);
       toast.error('Could not load the menu. Please refresh the page.');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [selectedOfficeId]);
 
-  const fetchDeletedMenu = useCallback(async () => {
+  const fetchDeletedMenu = useCallback(async (signal) => {
     setLoadingDeleted(true);
     try {
-      const response = await staffAPI.getDeletedMenu();
+      const response = await staffAPI.getDeletedMenu({ signal });
+      if (signal?.aborted) return;
       setDeletedItems(response.data.results || response.data || []);
     } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
       console.error('Error fetching deleted menu items:', error);
     } finally {
-      setLoadingDeleted(false);
+      if (!signal?.aborted) setLoadingDeleted(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchMenu();
-    fetchDeletedMenu();
+    const controller = new AbortController();
+    fetchMenu(controller.signal);
+    fetchDeletedMenu(controller.signal);
+    return () => controller.abort();
   }, [fetchMenu, fetchDeletedMenu]);
 
-  // Real-time synchronization via WebSocket for menu changes
-  useEffect(() => {
-    const unsubscribe = subscribeToMenuUpdates(() => {
-      fetchMenu();
-    });
-    return unsubscribe;
-  }, [fetchMenu]);
+  useMenuAndOrderSocket({
+    enabled: Boolean(user?.id),
+    onMenuUpdate: () => fetchMenu(),
+  });
 
   const handleExportMenu = async (format = 'xlsx') => {
     try {
@@ -321,11 +324,6 @@ const StaffMenu = () => {
 
       if (editingItem) {
         await staffAPI.updateMenuItem(editingItem.id, payload);
-        broadcastMenuEvent('menu_item_updated', {
-          ...payload,
-          id: editingItem.id,
-          office_id: payload.office_id ?? editingItem.office_id,
-        });
         setMenuItems(menuItems.map(item =>
           item.id === editingItem.id ? { ...item, ...payload } : item
         ));
@@ -336,10 +334,6 @@ const StaffMenu = () => {
           payload.office_id = selectedOfficeId === 'all' ? formData.office_id : selectedOfficeId;
         }
         const response = await staffAPI.createMenuItem(payload);
-        broadcastMenuEvent('menu_item_created', {
-          ...response.data,
-          office_id: response.data?.office_id ?? payload.office_id,
-        });
         setMenuItems([response.data, ...menuItems]);
         setShowAddForm(false);
         toast.success('Menu item added successfully');
@@ -370,9 +364,8 @@ const StaffMenu = () => {
   const handleDelete = async (id) => {
     if (window.confirm('Are you sure you want to delete this menu item?')) {
       try {
-        const itemToDelete = menuItems.find(item => item.id === id);
         await staffAPI.deleteMenuItem(id);
-        broadcastMenuEvent('menu_item_deleted', { id, office_id: itemToDelete?.office_id });
+        const itemToDelete = menuItems.find(item => item.id === id);
         setMenuItems(menuItems.filter(item => item.id !== id));
         if (itemToDelete) {
           setDeletedItems(prev => [{ ...itemToDelete, is_deleted: true }, ...prev]);
@@ -389,7 +382,6 @@ const StaffMenu = () => {
     setRestoringId(id);
     try {
       const response = await staffAPI.restoreMenuItem(id);
-      broadcastMenuEvent('menu_item_restored', response.data);
       setDeletedItems(prev => prev.filter(item => item.id !== id));
       setMenuItems(prev => [response.data, ...prev.filter(item => item.id !== id)]);
       toast.success(`"${response.data.name}" restored to menu`);
@@ -435,12 +427,6 @@ const StaffMenu = () => {
       };
 
       await staffAPI.updateMenuItem(id, updatePayload);
-      broadcastMenuEvent('menu_item_availability_changed', {
-        id,
-        office_id: itemToUpdate.office_id,
-        price: itemToUpdate.price,
-        is_available: newStatus,
-      });
 
       // Update local state
       setMenuItems(menuItems.map(item =>
@@ -500,13 +486,6 @@ const StaffMenu = () => {
           return staffAPI.updateMenuItem(id, updatePayload);
         })
       );
-      idsToUpdate.forEach((id) => {
-        broadcastMenuEvent('menu_item_availability_changed', {
-          id,
-          office_id: menuItems.find((item) => item.id === id)?.office_id,
-          is_available: markAvailable,
-        });
-      });
       setMenuItems((prev) =>
         prev.map((item) =>
           selectedIds.has(item.id) ? { ...item, is_available: markAvailable } : item
@@ -663,7 +642,6 @@ const StaffMenu = () => {
             const created = data?.created ?? 0;
             const updated = data?.updated ?? 0;
             toast.success(`Menu imported — ${created} created, ${updated} updated.`);
-            broadcastMenuEvent('menu_items_bulk_imported', { ...data, office_id: bulkTargetOfficeId });
             fetchMenu();
           }}
           onClose={() => setShowBulkPanel(false)}

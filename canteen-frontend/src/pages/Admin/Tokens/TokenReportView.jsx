@@ -29,26 +29,29 @@ export default function TokenReportView({ offices = [] }) {
   const [exporting, setExporting] = useState(false);
   const [reportData, setReportData] = useState([]);
 
-  const fetchReport = useCallback(async (month, officeId) => {
+  const fetchReport = useCallback(async (month, officeId, signal) => {
     try {
       setLoading(true);
       const params = { month };
       if (officeId && officeId !== 'all') {
         params.office_id = officeId;
       }
-      const res = await adminAPI.getTokenAllocationReport(params);
+      const res = await adminAPI.getTokenAllocationReport(params, { signal });
       const list = Array.isArray(res.data?.results) ? res.data.results : (Array.isArray(res.data) ? res.data : []);
       setReportData(list);
     } catch (err) {
+      if (signal?.aborted || err.code === 'ERR_CANCELED') return;
       console.error('Failed to load token allocation report:', err);
       toast.error('Could not fetch token allocation report.');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchReport(selectedMonth, selectedOffice);
+    const controller = new AbortController();
+    fetchReport(selectedMonth, selectedOffice, controller.signal);
+    return () => controller.abort();
   }, [fetchReport, selectedMonth, selectedOffice]);
 
   const handleExportCSV = async () => {

@@ -13,7 +13,7 @@ let inMemoryAccessToken = null;
 export const getAccessToken = () => {
   if (inMemoryAccessToken) return inMemoryAccessToken;
   try {
-    return localStorage.getItem('vcafe_access_token');
+    return localStorage.getItem('vcafe_access_token') || localStorage.getItem('access_token');
   } catch {
     return null;
   }
@@ -26,13 +26,14 @@ export const setAccessToken = (token) => {
       localStorage.setItem('vcafe_access_token', token);
     } else {
       localStorage.removeItem('vcafe_access_token');
+      localStorage.removeItem('access_token');
     }
   } catch (e) {}
 };
 
 export const getRefreshToken = () => {
   try {
-    return localStorage.getItem('vcafe_refresh_token');
+    return localStorage.getItem('vcafe_refresh_token') || localStorage.getItem('refresh_token');
   } catch {
     return null;
   }
@@ -44,6 +45,7 @@ export const setRefreshToken = (token) => {
       localStorage.setItem('vcafe_refresh_token', token);
     } else {
       localStorage.removeItem('vcafe_refresh_token');
+      localStorage.removeItem('refresh_token');
     }
   } catch (e) {}
 };
@@ -52,7 +54,9 @@ export const clearAuthTokens = () => {
   inMemoryAccessToken = null;
   try {
     localStorage.removeItem('vcafe_access_token');
+    localStorage.removeItem('access_token');
     localStorage.removeItem('vcafe_refresh_token');
+    localStorage.removeItem('refresh_token');
     localStorage.removeItem('user');
   } catch (e) {}
 };
@@ -103,83 +107,17 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
-// Response interceptor: Automatic 401 token refresh queue
-let isRefreshing = false;
-let failedQueue = [];
-
-const processQueue = (error, token = null) => {
-  failedQueue.forEach((prom) => {
-    if (error) {
-      prom.reject(error);
-    } else {
-      prom.resolve(token);
-    }
-  });
-  failedQueue = [];
-};
-
+// A rejected session is cleared immediately; protected requests are never retried.
 api.interceptors.response.use(
   (response) => response,
-  async (error) => {
-    const originalRequest = error.config;
-
-    if (!originalRequest || error.response?.status !== 401 || originalRequest._retry) {
-      return Promise.reject(error);
-    }
-
-    const url = originalRequest.url || '';
-    if (url.includes('/auth/token/') || url.includes('/auth/logout/')) {
-      return Promise.reject(error);
-    }
-
-    if (isRefreshing) {
-      return new Promise((resolve, reject) => {
-        failedQueue.push({ resolve, reject });
-      })
-        .then((token) => {
-          originalRequest.headers['Authorization'] = `Bearer ${token}`;
-          return api(originalRequest);
-        })
-        .catch((err) => Promise.reject(err));
-    }
-
-    originalRequest._retry = true;
-    isRefreshing = true;
-
-    const currentRefreshToken = getRefreshToken();
-    if (!currentRefreshToken) {
-      isRefreshing = false;
+  (error) => {
+    if (error.response?.status === 401) {
       clearAuthTokens();
-      return Promise.reject(error);
-    }
-
-    try {
-      const response = await axios.post(`${API_BASE_URL}/auth/token/refresh/`, {
-        refresh: currentRefreshToken,
-      });
-
-      const newAccessToken = response.data?.access;
-      if (!newAccessToken) {
-        throw new Error('No access token returned by refresh');
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('auth:unauthorized'));
       }
-
-      setAccessToken(newAccessToken);
-      if (response.data?.refresh) {
-        setRefreshToken(response.data.refresh);
-      }
-
-      api.defaults.headers.common['Authorization'] = `Bearer ${newAccessToken}`;
-      originalRequest.headers['Authorization'] = `Bearer ${newAccessToken}`;
-
-      processQueue(null, newAccessToken);
-      return api(originalRequest);
-    } catch (refreshError) {
-      processQueue(refreshError, null);
-      clearAuthTokens();
-      return Promise.reject(refreshError);
-    } finally {
-      isRefreshing = false;
     }
+    return Promise.reject(error);
   }
 );
 
@@ -204,9 +142,12 @@ export const authAPI = {
 
   logout: async () => {
     const refreshToken = getRefreshToken();
+    const accessToken = getAccessToken();
     try {
       if (refreshToken) {
-        await api.post('/auth/logout/', { refresh: refreshToken });
+        await api.post('/auth/logout/', { refresh: refreshToken }, {
+          headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
+        });
       }
     } catch (err) {
       console.warn('Logout error:', err);
@@ -230,9 +171,9 @@ export const authAPI = {
 
 // Employee API
 export const employeeAPI = {
-  getMenu: () => api.get('/employee/menu/'),
+  getMenu: (config = {}) => api.get('/employee/menu/', config),
   placeOrder: (orderData) => api.post('/employee/order/', orderData),
-  getOrders: () => api.get('/employee/orders/'),
+  getOrders: (config = {}) => api.get('/employee/orders/', config),
   cancelOrder: (orderId, reason = 'Cancelled by user') => api.post(`/orders/${orderId}/cancel/`, { reason }),
   getOrderReceipt: (orderId) => api.get(`/orders/${orderId}/receipt/`),
   getProfile: () => api.get('/profile/'),
@@ -240,9 +181,9 @@ export const employeeAPI = {
 
 // Guest API
 export const guestAPI = {
-  getMenu: () => api.get('/guest/menu/'),
+  getMenu: (config = {}) => api.get('/guest/menu/', config),
   placeOrder: (orderData) => api.post('/guest/order/', orderData),
-  getOrders: () => api.get('/guest/orders/'),
+  getOrders: (config = {}) => api.get('/guest/orders/', config),
   cancelOrder: (orderId, reason = 'Cancelled by user') => api.post(`/orders/${orderId}/cancel/`, { reason }),
   getOrderReceipt: (orderId) => api.get(`/orders/${orderId}/receipt/`),
   getProfile: () => api.get('/profile/'),
@@ -261,8 +202,8 @@ const buildBulkPayload = ({ file = null, text = '', format = '' }) => {
 
 // Staff API
 export const staffAPI = {
-  getMenu: (params = {}) => api.get('/staff/menu/', { params }),
-  getDeletedMenu: () => api.get('/staff/menu/', { params: { status: 'deleted' } }),
+  getMenu: (params = {}, config = {}) => api.get('/staff/menu/', { ...config, params }),
+  getDeletedMenu: (config = {}) => api.get('/staff/menu/', { ...config, params: { status: 'deleted' } }),
   createMenuItem: (data) => api.post('/staff/menu/', data),
   updateMenuItem: (id, data) => api.put(`/staff/menu/${id}/`, data),
   deleteMenuItem: (id) => api.delete(`/staff/menu/${id}/`),
@@ -307,11 +248,11 @@ export const staffAPI = {
 
 // Admin API
 export const adminAPI = {
-  getFilterOptions: () => api.get('/admin/users/filter-options/'),
+  getFilterOptions: (config = {}) => api.get('/admin/users/filter-options/', config),
 
   // Office Management
-  getOffices: async (params = {}) => {
-    return await api.get('/admin/offices/', { params });
+  getOffices: async (params = {}, config = {}) => {
+    return await api.get('/admin/offices/', { ...config, params });
   },
   createOffice: async (data) => {
     return await api.post('/admin/offices/', data);
@@ -324,8 +265,8 @@ export const adminAPI = {
   },
 
   // Entity Management
-  getEntities: async (params = {}) => {
-    return await api.get('/admin/entities/', { params });
+  getEntities: async (params = {}, config = {}) => {
+    return await api.get('/admin/entities/', { ...config, params });
   },
   createEntity: async (data) => {
     return await api.post('/admin/entities/', data);
@@ -346,18 +287,18 @@ export const adminAPI = {
   },
 
   // User Management
-  getUsers: async () => {
-    const response = await api.get('/admin/users/');
+  getUsers: async (config = {}) => {
+    const response = await api.get('/admin/users/', config);
     return response;
   },
 
-  getOperationsUsers: (params = {}) => api.get('/admin/staff-users/', { params }),
+  getOperationsUsers: (params = {}, config = {}) => api.get('/admin/staff-users/', { ...config, params }),
   createOperationsUser: (data) => api.post('/admin/staff-users/', data),
   updateOperationsUser: (userId, data) => api.patch(`/admin/staff-users/${userId}/`, data),
   deleteOperationsUser: (userId) => api.delete(`/admin/staff-users/${userId}/`),
   assignStaffOffice: (userId, data) => api.patch(`/admin/staff-users/${userId}/assign-office/`, data),
 
-  getDiners: (params = {}) => api.get('/admin/diners/', { params }),
+  getDiners: (params = {}, config = {}) => api.get('/admin/diners/', { ...config, params }),
   createDiner: (data) => api.post('/admin/diners/', data),
   updateDiner: (dinerId, data) => api.patch(`/admin/diners/${dinerId}/`, data),
   deleteDiner: (dinerId) => api.delete(`/admin/diners/${dinerId}/`),
@@ -379,8 +320,8 @@ export const adminAPI = {
     return response;
   },
 
-  getDeletedUsers: async () => {
-    const response = await api.get('/admin/users/', { params: { status: 'deleted' } });
+  getDeletedUsers: async (config = {}) => {
+    const response = await api.get('/admin/users/', { ...config, params: { status: 'deleted' } });
     return response;
   },
 
@@ -399,8 +340,8 @@ export const adminAPI = {
     return response;
   },
 
-  getPasswordResetRequests: async () => {
-    const response = await api.get('/admin/password-resets/');
+  getPasswordResetRequests: async (config = {}) => {
+    const response = await api.get('/admin/password-resets/', config);
     return response;
   },
 
@@ -598,8 +539,8 @@ export const adminAPI = {
     return await api.post(`/admin/tokens/users/${userId}/top-up/`, data);
   },
   topUpDinerTokens: (dinerId, data) => api.post(`/admin/tokens/diners/${dinerId}/top-up/`, data),
-  getTokenAllocationReport: async (params = {}) => {
-    return await api.get('/admin/tokens/report/', { params });
+  getTokenAllocationReport: async (params = {}, config = {}) => {
+    return await api.get('/admin/tokens/report/', { ...config, params });
   },
   downloadTokenAllocationReportCSV: async (month, officeId = '') => {
     return await api.get('/admin/tokens/report/', {
@@ -613,9 +554,9 @@ export const adminAPI = {
   updateSettings: (data) => api.patch('/admin/settings/', data),
 
   // Dashboard endpoint
-  getDashboardStats: async () => {
+  getDashboardStats: async (config = {}) => {
     try {
-      return await api.get('/admin/dashboard/stats/');
+      return await api.get('/admin/dashboard/stats/', config);
     } catch (error) {
       console.error('Error in getDashboardStats:', error.response?.status, error.response?.data || error.message);
       throw error;
@@ -652,9 +593,9 @@ export const adminAPI = {
 
 // Staff Admin API (Cafeteria Transactions Only)
 export const staffAdminAPI = {
-  getDashboard: async (limit = 50) => {
+  getDashboard: async (limit = 50, config = {}) => {
     try {
-      return await api.get(`/staff-admin/dashboard/?limit=${limit}`);
+      return await api.get(`/staff-admin/dashboard/?limit=${limit}`, config);
     } catch (error) {
       console.error('Error in staffAdminAPI.getDashboard:', error.response?.status, error.response?.data || error.message);
       throw error;
@@ -663,7 +604,7 @@ export const staffAdminAPI = {
 };
 
 export const claimsAPI = {
-  list: (params = {}) => api.get('/claims/', { params }),
+  list: (params = {}, config = {}) => api.get('/claims/', { ...config, params }),
   create: (formData) => api.post('/claims/', formData),
   review: (id, payload) => api.patch(`/claims/${id}/review/`, payload),
   reviewPost: (id, payload) => api.post(`/claims/${id}/review/`, payload),
@@ -673,9 +614,9 @@ export const claimsAPI = {
 
 // Financial Transactions History API (read-only ledger for the finance team)
 export const financeAPI = {
-  getTransactions: (params = {}) => api.get('/finance/transactions/', { params }),
+  getTransactions: (params = {}, config = {}) => api.get('/finance/transactions/', { ...config, params }),
   getSummary: () => api.get('/finance/transactions/summary/'),
-  getOverview: (params = {}) => api.get('/finance/overview/', { params }),
+  getOverview: (params = {}, config = {}) => api.get('/finance/overview/', { ...config, params }),
   getActivities: (params = {}) => api.get('/finance/activities/', { params }),
 };
 

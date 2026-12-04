@@ -35,26 +35,35 @@ const StaffAdminDashboard = () => {
   const [shiftFilter, setShiftFilter] = useState('all');
   const [selectedReceiptOrder, setSelectedReceiptOrder] = useState(null);
 
-  const fetchDashboardData = useCallback(async () => {
+  const fetchDashboardData = useCallback(async (signal) => {
     try {
       setLoading(true);
-      const res = await staffAdminAPI.getDashboard(60);
+      const res = await staffAdminAPI.getDashboard(60, { signal });
       setDashboardData(res.data);
     } catch (err) {
+      if (signal?.aborted || err.code === 'ERR_CANCELED') return;
       toast.error(err.response?.data?.error || err.message || 'Failed to load cafeteria transactions data');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchDashboardData();
+    const controller = new AbortController();
+    fetchDashboardData(controller.signal);
+    return () => controller.abort();
   }, [fetchDashboardData]);
 
   useEffect(() => {
-    adminAPI.getFilterOptions()
-      .then(({ data }) => setShiftOptions(data?.work_shifts || []))
-      .catch((err) => console.error('Failed to load active work shifts:', err));
+    const controller = new AbortController();
+    adminAPI.getFilterOptions({ signal: controller.signal })
+      .then(({ data }) => {
+        if (!controller.signal.aborted) setShiftOptions(data?.work_shifts || []);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) console.error('Failed to load active work shifts:', err);
+      });
+    return () => controller.abort();
   }, []);
 
   // Filtered live cafeteria transactions

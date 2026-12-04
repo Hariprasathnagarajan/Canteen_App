@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Clock3, Download, FileText, Plus, RefreshCw, UploadCloud } from 'lucide-react';
 import { toast } from 'react-toastify';
-import { claimsAPI, adminAPI } from '../../utils/api';
+import { claimsAPI } from '../../utils/api';
 import { useAuth } from '../../context/AuthContext';
 import { useOffice } from '../../context/OfficeContext';
 import { downloadAuthenticatedExport } from '../../utils/exportFile';
 import Modal from '../../components/Modal';
-import { useRealtimeResource } from '../../hooks/useRealtimeResource';
 
 const STATUS_TABS = [
   { id: 'all', label: 'All' }, { id: 'pending', label: 'Pending' },
@@ -21,14 +20,16 @@ const money = (amount) => `₹${Number(amount || 0).toLocaleString('en-IN', { mi
 
 export default function ClaimsHub() {
   const { user } = useAuth();
-  const { selectedOfficeId } = useOffice();
+  const { offices, selectedOfficeId } = useOffice();
   const role = user?.role;
   const isSuperAdmin = role === 'super_admin';
   const canSubmit = ['staff_admin', 'super_admin'].includes(role);
   const canReview = ['finance', 'super_admin'].includes(role);
   const canPay = ['finance', 'super_admin'].includes(role);
-  const [offices, setOffices] = useState([]);
   const [claimOfficeId, setClaimOfficeId] = useState('');
+  const [claims, setClaims] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [claimsError, setClaimsError] = useState(null);
   const [activeStatus, setActiveStatus] = useState('all');
   const [showSubmit, setShowSubmit] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -42,39 +43,37 @@ export default function ClaimsHub() {
     () => isSuperAdmin && selectedOfficeId && selectedOfficeId !== 'all' ? { office_id: selectedOfficeId } : {},
     [isSuperAdmin, selectedOfficeId]
   );
-  const fetchClaims = useCallback(async () => {
-    const response = await claimsAPI.list(officeParams);
-    const results = response.data?.results || response.data || [];
-    return Array.isArray(results) ? results : [];
+  const loadClaims = useCallback(async (signal) => {
+    setLoading(true);
+    try {
+      const response = await claimsAPI.list(officeParams, { signal });
+      const results = response.data?.results || response.data || [];
+      setClaims(Array.isArray(results) ? results : []);
+      setClaimsError(null);
+    } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
+      setClaimsError(error);
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
   }, [officeParams]);
-  const {
-    data: claimData,
-    loading,
-    error: claimsError,
-    refetch: loadClaims,
-  } = useRealtimeResource({
-    fetcher: fetchClaims,
-    eventTypes: ['claim_updated'],
-    deps: [fetchClaims],
-    cacheKey: `claims:${user?.id || role}:${selectedOfficeId || 'all'}`,
-  });
-  const claims = Array.isArray(claimData) ? claimData : [];
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadClaims(controller.signal);
+    return () => controller.abort();
+  }, [loadClaims]);
+
+  useEffect(() => {
+    if (!isSuperAdmin) return;
+    if (offices.length > 0 && !claimOfficeId) {
+      setClaimOfficeId(String(selectedOfficeId && selectedOfficeId !== 'all' ? selectedOfficeId : offices[0].id));
+    }
+  }, [isSuperAdmin, offices, selectedOfficeId, claimOfficeId]);
 
   useEffect(() => {
     if (claimsError) toast.error(claimsError.response?.data?.detail || 'Could not load claims.');
   }, [claimsError]);
-  useEffect(() => {
-    if (!isSuperAdmin) return;
-    adminAPI.getFilterOptions().then(({ data }) => {
-      const officeRows = data?.offices || [];
-      setOffices(officeRows);
-      if (officeRows.length > 0 && !claimOfficeId) {
-        setClaimOfficeId(String(selectedOfficeId && selectedOfficeId !== 'all' ? selectedOfficeId : officeRows[0].id));
-      }
-    }).catch((error) => {
-      toast.error(error.response?.data?.detail || 'Could not load offices.');
-    });
-  }, [isSuperAdmin, selectedOfficeId, claimOfficeId]);
   const filteredClaims = useMemo(() => activeStatus === 'all' ? claims : claims.filter((claim) => normalizeStatus(claim.status) === activeStatus), [claims, activeStatus]);
   const metrics = useMemo(() => ({
     total: claims.length,
@@ -145,7 +144,7 @@ export default function ClaimsHub() {
     </section>
 
     <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-      <div className="flex flex-col justify-between gap-3 border-b border-slate-100 p-4 sm:flex-row sm:items-center sm:p-5"><div className="flex flex-wrap gap-1 rounded-xl bg-slate-100 p-1" role="tablist" aria-label="Filter claims by status">{STATUS_TABS.map((tab) => <button key={tab.id} type="button" role="tab" aria-selected={activeStatus === tab.id} onClick={() => setActiveStatus(tab.id)} className={`rounded-lg px-3 py-2 text-xs font-semibold ${activeStatus === tab.id ? 'bg-white text-slate-950 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>{tab.label}</button>)}</div><button type="button" onClick={loadClaims} disabled={loading} className="inline-flex min-h-9 items-center gap-2 self-start rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50 sm:self-auto"><RefreshCw size={14} className={loading ? 'animate-spin' : ''} />Refresh</button></div>
+      <div className="flex flex-col justify-between gap-3 border-b border-slate-100 p-4 sm:flex-row sm:items-center sm:p-5"><div className="flex flex-wrap gap-1 rounded-xl bg-slate-100 p-1" role="tablist" aria-label="Filter claims by status">{STATUS_TABS.map((tab) => <button key={tab.id} type="button" role="tab" aria-selected={activeStatus === tab.id} onClick={() => setActiveStatus(tab.id)} className={`rounded-lg px-3 py-2 text-xs font-semibold ${activeStatus === tab.id ? 'bg-white text-slate-950 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>{tab.label}</button>)}</div><button type="button" onClick={() => loadClaims()} disabled={loading} className="inline-flex min-h-9 items-center gap-2 self-start rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50 sm:self-auto"><RefreshCw size={14} className={loading ? 'animate-spin' : ''} />Refresh</button></div>
       <div className="overflow-x-auto"><table className="w-full min-w-[1040px] text-left text-sm"><thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500"><tr>{['Claim / Submitted', 'Office', 'Expense', 'Amount', 'Status', 'Approval remarks', 'Payout reference', 'Actions'].map((label) => <th key={label} className="px-4 py-3.5">{label}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">
         {loading ? <tr><td colSpan="8" className="px-4 py-12 text-center text-slate-500">Loading claims…</td></tr> : filteredClaims.length === 0 ? <tr><td colSpan="8" className="px-4 py-12 text-center text-slate-500">No claims in this view.</td></tr> : filteredClaims.map((claim) => {
           const isPending = ['pending', 'pending_admin'].includes(claim.status);

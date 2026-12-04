@@ -11,12 +11,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { toast } from 'react-toastify';
-import { claimsAPI, adminAPI } from '../../utils/api';
+import { claimsAPI } from '../../utils/api';
 import { useAuth } from '../../context/AuthContext';
 import { useOffice } from '../../context/OfficeContext';
 import Modal from '../../components/Modal';
 import StatusBadge from '../../components/StatusBadge';
-import { useRealtimeResource } from '../../hooks/useRealtimeResource';
 
 const STATUS_TABS = [
   { id: 'all', label: 'All' },
@@ -36,7 +35,7 @@ const formatMoney = (amount) =>
 
 export default function StaffClaims() {
   const { user } = useAuth();
-  const { selectedOfficeId } = useOffice();
+  const { offices, selectedOfficeId } = useOffice();
   const role = user?.role;
   const isSuperAdmin = role === 'super_admin';
   const canSubmit = ['staff_admin', 'super_admin'].includes(role);
@@ -46,8 +45,10 @@ export default function StaffClaims() {
   const [submitting, setSubmitting] = useState(false);
 
   // Office choices for super_admin
-  const [offices, setOffices] = useState([]);
   const [claimOfficeId, setClaimOfficeId] = useState('');
+  const [claims, setClaims] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [claimsError, setClaimsError] = useState(null);
 
   const officeParams = useMemo(() => {
     return isSuperAdmin && selectedOfficeId && selectedOfficeId !== 'all'
@@ -55,46 +56,38 @@ export default function StaffClaims() {
       : {};
   }, [isSuperAdmin, selectedOfficeId]);
 
-  const fetchClaims = useCallback(async () => {
-    const response = await claimsAPI.list(officeParams);
-    const results = response.data?.results || response.data || [];
-    return Array.isArray(results) ? results : [];
+  const loadClaims = useCallback(async (signal) => {
+    setLoading(true);
+    try {
+      const response = await claimsAPI.list(officeParams, { signal });
+      const results = response.data?.results || response.data || [];
+      setClaims(Array.isArray(results) ? results : []);
+      setClaimsError(null);
+    } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
+      setClaimsError(error);
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
   }, [officeParams]);
-  const {
-    data: claimData,
-    loading,
-    error: claimsError,
-    refetch: loadClaims,
-  } = useRealtimeResource({
-    fetcher: fetchClaims,
-    eventTypes: ['claim_updated'],
-    deps: [fetchClaims],
-    cacheKey: `claims:${user?.id || role}:${selectedOfficeId || 'all'}`,
-  });
-  const claims = Array.isArray(claimData) ? claimData : [];
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadClaims(controller.signal);
+    return () => controller.abort();
+  }, [loadClaims]);
+
+  useEffect(() => {
+    if (isSuperAdmin && offices.length > 0 && !claimOfficeId) {
+      setClaimOfficeId(String(selectedOfficeId && selectedOfficeId !== 'all' ? selectedOfficeId : offices[0].id));
+    }
+  }, [isSuperAdmin, offices, selectedOfficeId, claimOfficeId]);
 
   useEffect(() => {
     if (claimsError) {
       toast.error(claimsError.response?.data?.detail || 'Could not load claims.');
     }
   }, [claimsError]);
-
-  useEffect(() => {
-    if (isSuperAdmin) {
-      adminAPI
-        .getFilterOptions()
-        .then(({ data }) => {
-          const rows = data?.offices || [];
-          setOffices(rows);
-          if (rows.length > 0 && !claimOfficeId) {
-            setClaimOfficeId(String(selectedOfficeId && selectedOfficeId !== 'all' ? selectedOfficeId : rows[0].id));
-          }
-        })
-        .catch((error) => {
-          toast.error(error.response?.data?.detail || 'Could not load offices.');
-        });
-    }
-  }, [isSuperAdmin, selectedOfficeId, claimOfficeId]);
 
   const filteredClaims = useMemo(() => {
     if (activeStatus === 'all') return claims;
@@ -177,7 +170,7 @@ export default function StaffClaims() {
         <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={loadClaims}
+            onClick={() => loadClaims()}
             disabled={loading}
             className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 shadow-xs hover:bg-slate-50 disabled:opacity-60"
             title="Refresh Claims"

@@ -1,15 +1,18 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { authAPI, clearAuthTokens, getAccessToken, getRefreshToken } from '../utils/api';
+import { authAPI, clearAuthTokens, getAccessToken } from '../utils/api';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import 'react-toastify/dist/ReactToastify.css';
 import { getDefaultRoute } from '../utils/routes';
 import LoadingFallback from '../components/canteen/LoadingFallback';
-import { registerWsUser, subscribeToTokenUpdates } from '../utils/orderSync';
+import { disconnectWebSocket } from '../utils/orderSync';
 
 const AuthContext = createContext();
 
 const DINER_ROLES = ['employee', 'intern', 'guest'];
+const PUBLIC_PATHS = new Set(['/login', '/forgot-password', '/reset-password']);
+
+const normalizePath = (pathname) => pathname.replace(/\/+$/, '') || '/';
 
 const getStoredUser = (userData) => {
   const role = (userData.role || '').toLowerCase();
@@ -61,6 +64,7 @@ export const AuthProvider = ({ children }) => {
   // Synchronously initialize user and auth state from localStorage to prevent white screens
   const [user, setUser] = useState(() => {
     try {
+      if (!getAccessToken()) return null;
       const stored = localStorage.getItem('user');
       return stored ? JSON.parse(stored) : null;
     } catch {
@@ -70,16 +74,15 @@ export const AuthProvider = ({ children }) => {
 
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
     try {
-      return !!(localStorage.getItem('user') || getAccessToken() || getRefreshToken());
+      return Boolean(getAccessToken() && localStorage.getItem('user'));
     } catch {
       return false;
     }
   });
 
-  // Only start in loading state if we have NO cached user credentials at all
   const [loading, setLoading] = useState(() => {
     try {
-      return !localStorage.getItem('user');
+      return Boolean(getAccessToken() && !localStorage.getItem('user'));
     } catch {
       return false;
     }
@@ -96,20 +99,15 @@ export const AuthProvider = ({ children }) => {
       if (!isSilent) setLoading(true);
       setError(null);
       
-      const token = getAccessToken() || getRefreshToken();
-      if (!token && !localStorage.getItem('user')) {
+      if (!getAccessToken()) {
+        clearAuthTokens();
         setUser(null);
         setIsAuthenticated(false);
         setLoading(false);
         return null;
       }
       
-      const response = await authAPI.getProfile().catch(err => {
-        if (err.response?.status === 401) {
-          clearAuthTokens();
-        }
-        throw err;
-      });
+      const response = await authAPI.getProfile();
       
       const userData = response?.data;
       if (!userData || !userData.id) {
@@ -127,6 +125,7 @@ export const AuthProvider = ({ children }) => {
     } catch (error) {
       if (error.response?.status === 401) {
         clearAuthTokens();
+        disconnectWebSocket();
         setUser(null);
         setIsAuthenticated(false);
       }
@@ -140,93 +139,38 @@ export const AuthProvider = ({ children }) => {
   // DO NOT re-run on every location/route change (that caused white screens on every navigation)
   useEffect(() => {
     if (initialCheckedRef.current) return;
-    initialCheckedRef.current = true;
 
-    if (location.pathname !== '/login' && location.pathname !== '/reset-password') {
+    const isPublicRoute = PUBLIC_PATHS.has(normalizePath(location.pathname));
+    if (isPublicRoute) {
+      if (!getAccessToken()) {
+        setUser(null);
+        setIsAuthenticated(false);
+      }
+      setLoading(false);
+      return;
+    }
+
+    initialCheckedRef.current = true;
+    if (getAccessToken()) {
       const hasStoredUser = !!localStorage.getItem('user');
-      // If we have a cached user, do silent background re-validation (0ms white screen)
       checkAuth(hasStoredUser);
     } else {
+      setUser(null);
+      setIsAuthenticated(false);
       setLoading(false);
     }
   }, [checkAuth, location.pathname]);
 
-  // Real-time synchronization via WebSocket: register user and listen for live balance updates
   useEffect(() => {
-    if (user?.id) {
-      registerWsUser(user);
-    }
-  }, [user?.id, user?.role]);
-
-  useEffect(() => {
-    if (!user?.id || !DINER_ROLES.includes((user?.role || '').toLowerCase())) return;
-    const unsubscribe = subscribeToTokenUpdates((event) => {
-      const payload = event?.data || event;
-      const targetUserId = event?.user_id ?? payload?.user_id;
-      if (targetUserId && Number(targetUserId) !== Number(user.id)) return;
-
-      const newBalance = event.monthly_tokens ?? event.tokens ?? payload?.monthly_tokens ?? payload?.tokens;
-      if (newBalance !== undefined && newBalance !== null) {
-        setUser((prev) => {
-          if (!prev) return prev;
-          const updated = {
-            ...prev,
-            tokens: newBalance,
-            monthly_tokens: newBalance,
-            tokens_remaining: newBalance,
-            diner_profile: prev.diner_profile
-              ? {
-                  ...prev.diner_profile,
-                  monthly_tokens: newBalance,
-                  daily_limit: event.daily_limit ?? payload?.daily_limit ?? prev.diner_profile.daily_limit,
-                  tokens_used_today: event.tokens_used_today ?? payload?.tokens_used_today ?? prev.diner_profile.tokens_used_today,
-                  daily_remaining: event.daily_remaining ?? payload?.daily_remaining ?? prev.diner_profile.daily_remaining,
-                  category_limits: event.category_limits ?? payload?.category_limits ?? prev.diner_profile.category_limits,
-                  category_usage: event.category_usage ?? payload?.category_usage ?? prev.diner_profile.category_usage,
-                  category_remaining: event.category_remaining ?? payload?.category_remaining ?? prev.diner_profile.category_remaining,
-                }
-              : prev.diner_profile,
-          };
-          try {
-            localStorage.setItem('user', JSON.stringify(updated));
-          } catch (e) {}
-          return updated;
-        });
-
-        const credited = Number(event.credited_tokens ?? payload?.credited_tokens ?? 0);
-        const reason = String(event.reason || payload?.reason || '');
-        if (credited > 0) {
-          if (reason.toLowerCase().includes('monthly')) {
-            toast.success(`Monthly allocation: ${newBalance} tokens in your wallet`);
-          } else {
-            toast.success(`+${credited} tokens credited! New balance: ${newBalance} tk`);
-          }
-        }
-      }
-
-      // Re-validate state from backend silently
-      checkAuth(true);
-    });
-    return unsubscribe;
-  }, [user?.id, checkAuth]);
-
-  // Periodic polling & window focus sync for diner roles
-  useEffect(() => {
-    if (!user?.id || !['employee', 'intern', 'guest'].includes(user?.role)) return;
-
-    const handleFocus = () => {
-      checkAuth(true);
+    const handleUnauthorized = () => {
+      disconnectWebSocket();
+      setUser(null);
+      setIsAuthenticated(false);
+      setError(null);
+      setLoading(false);
     };
-    window.addEventListener('focus', handleFocus);
-
-    const timer = setInterval(() => {
-      checkAuth(true);
-    }, 8000);
-
-    return () => {
-      window.removeEventListener('focus', handleFocus);
-      clearInterval(timer);
-    };
+    window.addEventListener('auth:unauthorized', handleUnauthorized);
+    return () => window.removeEventListener('auth:unauthorized', handleUnauthorized);
   }, [user?.id, user?.role, checkAuth]);
 
   const login = async (credentials) => {
@@ -251,6 +195,7 @@ export const AuthProvider = ({ children }) => {
       setUser(userToStore);
       setIsAuthenticated(true);
       setLoading(false);
+      initialCheckedRef.current = true;
       
       toast.success(`Welcome back, ${userToStore.name}.`);
       
@@ -309,22 +254,19 @@ export const AuthProvider = ({ children }) => {
   };
 
   const logout = async () => {
+    const logoutRequest = authAPI.logout();
+    clearAuthTokens();
+    disconnectWebSocket();
+    setUser(null);
+    setIsAuthenticated(false);
+    setError(null);
+    setLoading(false);
+    navigate('/login', { replace: true });
+    toast.success('Logged out successfully', { autoClose: 1400 });
     try {
-      setLoading(true);
-      try {
-        await authAPI.logout();
-      } catch (err) {
-        console.warn('Logout API call failed, continuing client cleanup:', err);
-      }
-    } finally {
-      // Always clear auth tokens and state
-      clearAuthTokens();
-      setUser(null);
-      setIsAuthenticated(false);
-      setError(null);
-      setLoading(false);
-      navigate('/login', { replace: true });
-      toast.success('Logged out successfully', { autoClose: 1400 });
+      await logoutRequest;
+    } catch (err) {
+      console.warn('Logout API call failed, continuing client cleanup:', err);
     }
   };
 

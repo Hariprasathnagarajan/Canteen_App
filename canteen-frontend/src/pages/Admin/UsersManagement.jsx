@@ -3,6 +3,7 @@ import { Building2, Coins, Loader2, MapPin, Plus, Search, ShieldCheck, Trash2, U
 import { toast } from 'react-toastify';
 import { adminAPI } from '../../utils/api';
 import { useAuth } from '../../context/AuthContext';
+import { useOffice } from '../../context/OfficeContext';
 import Modal from '../../components/Modal';
 import CreateOfficeModal from '../../components/canteen/CreateOfficeModal';
 import CreateEntityModal from '../../components/canteen/CreateEntityModal';
@@ -354,12 +355,13 @@ function AccountModal({ kind, offices, entities, currentUser, onClose, onSave, o
 
 export default function UsersManagement() {
   const { user: currentUser } = useAuth();
+  const { offices: sharedOffices, refreshOffices } = useOffice();
   const isSuperAdmin = Boolean(currentUser?.role === 'super_admin' || currentUser?.is_superuser);
   const isStaffAdmin = currentUser?.role === 'staff_admin';
   const [activeTab, setActiveTab] = useState('operations');
   const [operations, setOperations] = useState([]);
   const [diners, setDiners] = useState([]);
-  const [offices, setOffices] = useState([]);
+  const [offices, setOffices] = useState(sharedOffices);
   const [entities, setEntities] = useState([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -381,27 +383,34 @@ export default function UsersManagement() {
   const [selectedDinerIds, setSelectedDinerIds] = useState([]);
   const [bulkDinerOpen, setBulkDinerOpen] = useState(false);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (signal) => {
     setLoading(true);
     try {
-      const [operationsResponse, dinersResponse, officesResponse, entitiesResponse] = await Promise.all([
-        adminAPI.getOperationsUsers(),
-        adminAPI.getDiners(),
-        adminAPI.getOffices(),
-        adminAPI.getEntities(),
+      const [operationsResponse, dinersResponse, entitiesResponse] = await Promise.all([
+        adminAPI.getOperationsUsers({}, { signal }),
+        adminAPI.getDiners({}, { signal }),
+        adminAPI.getEntities({}, { signal }),
       ]);
       setOperations(rowsFrom(operationsResponse.data));
       setDiners(rowsFrom(dinersResponse.data));
-      setOffices(rowsFrom(officesResponse.data));
       setEntities(rowsFrom(entitiesResponse.data));
     } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
       toast.error(errorMessage(error), { toastId: 'users-directory-load' });
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
-  useEffect(() => { loadData(); }, [loadData]);
+  useEffect(() => {
+    setOffices(sharedOffices);
+  }, [sharedOffices]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadData(controller.signal);
+    return () => controller.abort();
+  }, [loadData]);
 
   const visibleOperations = useMemo(() => operations.filter((account) => {
     const term = search.trim().toLowerCase();
@@ -683,12 +692,12 @@ export default function UsersManagement() {
       {showAccountModal && <AccountModal kind={activeTab === 'diners' ? 'diner' : 'operations'} offices={offices.filter((office) => office.is_active !== false)} entities={entities.filter((entity) => entity.is_active !== false)} currentUser={currentUser} onClose={() => setShowAccountModal(false)} onCreateOffice={() => { setShowAccountModal(false); setShowOfficeModal(true); }} onSave={saveAccount} submitting={submitting} />}
       {officeTarget && <OfficeAssignmentModal account={officeTarget} offices={offices} onClose={() => setOfficeTarget(null)} onSave={saveOfficeAssignment} submitting={submitting} />}
       {dinerTarget && <DinerAssignmentModal diner={dinerTarget} offices={offices} entities={entities} onClose={() => setDinerTarget(null)} onSave={saveDinerAssignment} submitting={submitting} />}
-      {officeEditTarget && <CreateOfficeModal isOpen onClose={() => setOfficeEditTarget(null)} officeToEdit={officeEditTarget} onOfficeCreated={async () => { setOfficeEditTarget(null); await loadData(); }} />}
+      {officeEditTarget && <CreateOfficeModal isOpen onClose={() => setOfficeEditTarget(null)} officeToEdit={officeEditTarget} onOfficeCreated={async () => { setOfficeEditTarget(null); await refreshOffices(); await loadData(); }} />}
       {entityEditTarget && <EditEntityModal entity={entityEditTarget} onClose={() => setEntityEditTarget(null)} onSave={saveEntityEdit} submitting={submitting} />}
       {operationEditTarget && <EditOperationsModal account={operationEditTarget} offices={offices.filter((office) => office.is_active)} isSuperAdmin={isSuperAdmin} isStaffAdmin={isStaffAdmin} onClose={() => setOperationEditTarget(null)} onSave={saveOperationEdit} submitting={submitting} />}
       {dinerEditTarget && <EditDinerModal diner={dinerEditTarget} offices={offices.filter((office) => office.is_active)} entities={entities.filter((entity) => entity.is_active)} isSuperAdmin={isSuperAdmin} onClose={() => setDinerEditTarget(null)} onSave={saveDinerEdit} submitting={submitting} />}
       {bulkDinerOpen && <BulkDinerModal selectedCount={selectedDinerIds.length} offices={offices.filter((office) => office.is_active)} entities={entities.filter((entity) => entity.is_active)} isSuperAdmin={isSuperAdmin} onClose={() => setBulkDinerOpen(false)} onSave={saveBulkDiners} submitting={submitting} />}
-      <CreateOfficeModal isOpen={showOfficeModal} onClose={() => setShowOfficeModal(false)} onOfficeCreated={async () => { setShowOfficeModal(false); await loadData(); }} />
+      <CreateOfficeModal isOpen={showOfficeModal} onClose={() => setShowOfficeModal(false)} onOfficeCreated={async () => { setShowOfficeModal(false); await refreshOffices(); await loadData(); }} />
       <CreateEntityModal isOpen={showEntityModal} onClose={() => setShowEntityModal(false)} onEntityCreated={loadData} />
       <TopUpModal
         isOpen={Boolean(topUpTarget)}

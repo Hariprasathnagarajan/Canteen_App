@@ -34,7 +34,7 @@ import {
   isSoundEnabled,
   setSoundEnabled
 } from '../../utils/audioAlerts';
-import { broadcastOrderEvent, subscribeToOrderUpdates } from '../../utils/orderSync';
+import { useMenuAndOrderSocket } from '../../utils/orderSync';
 
 const STATUS_FILTERS = [
   { id: 'pending', label: 'Pending', activeClass: 'bg-amber-500 text-white', idleClass: 'bg-amber-50 text-amber-800 border border-amber-200' },
@@ -108,7 +108,7 @@ const StaffOrders = () => {
   };
 
   // Fetch orders from backend
-  const fetchOrders = useCallback(async (isSilent = false) => {
+  const fetchOrders = useCallback(async (isSilent = false, signal) => {
     if (!isSilent) setLoading(true);
 
     try {
@@ -116,7 +116,7 @@ const StaffOrders = () => {
       if (isSuperAdmin && selectedOfficeId !== 'all') {
         params.office_id = selectedOfficeId;
       }
-      const response = await api.get('/staff/orders/', { params });
+      const response = await api.get('/staff/orders/', { params, signal });
 
       const orderList = Array.isArray(response.data.results)
         ? response.data.results
@@ -148,44 +148,33 @@ const StaffOrders = () => {
 
       setOrders(orderList);
     } catch (error) {
-      if (!isSilent) {
+      if (!signal?.aborted && error.code !== 'ERR_CANCELED' && !isSilent) {
         toast.error('Failed to load orders');
       }
     } finally {
-      if (!isSilent) setLoading(false);
+      if (!signal?.aborted && !isSilent) setLoading(false);
     }
   }, [searchTerm, isSuperAdmin, selectedOfficeId]);
 
   // Initial fetch
   useEffect(() => {
-    fetchOrders(false);
+    const controller = new AbortController();
+    fetchOrders(false, controller.signal);
+    return () => controller.abort();
   }, [fetchOrders]);
 
-  // Real-time synchronization via WebSocket / BroadcastChannel
-  useEffect(() => {
-    const unsubscribe = subscribeToOrderUpdates((event) => {
-      const action = event?.action || '';
-      const isOrderEvent = event?.type === 'order_update' || event?.type === 'order_updated'
-        || action.startsWith('order_') || action === 'status_changed';
-      if (!isOrderEvent) return;
-
-      if (action === 'order_created') {
-        playOrderChime();
-        toast.info('🔔 New order received!', { icon: '🔔' });
-      }
-      fetchOrders(true);
-    });
-
-    return unsubscribe;
+  const handleOrderUpdate = useCallback((event) => {
+    if (event.action === 'order_created') {
+      playOrderChime();
+      toast.info('🔔 New order received!', { icon: '🔔' });
+    }
+    fetchOrders(true);
   }, [fetchOrders]);
 
-  // Live polling: every 4 seconds
-  useEffect(() => {
-    const timer = setInterval(() => {
-      fetchOrders(true);
-    }, 4000);
-    return () => clearInterval(timer);
-  }, [fetchOrders]);
+  useMenuAndOrderSocket({
+    enabled: Boolean(user?.id),
+    onOrderUpdate: handleOrderUpdate,
+  });
 
   // Sound toggle
   const toggleSound = async () => {
@@ -208,11 +197,6 @@ const StaffOrders = () => {
       const response = await staffAPI.updateOrderStatus(orderId, status);
       const updatedStatus = normalizeOrderStatus(response?.data?.status || status);
       setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status: updatedStatus } : o)));
-
-      broadcastOrderEvent(`order_${updatedStatus}`, {
-        orderId,
-        status: updatedStatus,
-      });
 
       if (updatedStatus === 'declined') {
         toast.info(`Order #${orderId} declined & refunded.`);

@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import { api } from '../utils/api';
 import { useAuth } from './AuthContext';
@@ -6,6 +7,16 @@ import { useAuth } from './AuthContext';
 const OfficeContext = createContext(null);
 const OFFICE_STORAGE_KEY = 'vcafe_selected_office_id';
 const OFFICE_SWITCH_ROLES = new Set(['super_admin']);
+const OFFICE_SELECTOR_PATHS = new Set([
+  '/admin/tokens',
+  '/admin/users',
+  '/staff/menu',
+  '/staff/orders',
+  '/staff-admin/claims',
+  '/claims',
+  '/finance/dashboard',
+]);
+const normalizePath = (pathname) => pathname.replace(/\/+$/, '') || '/';
 
 const DEFAULT_OFFICE_VALUE = {
   offices: [],
@@ -28,10 +39,12 @@ const readStoredOfficeId = () => {
 
 export const OfficeProvider = ({ children }) => {
   const { isAuthenticated, loading, user } = useAuth();
+  const location = useLocation();
   const [offices, setOffices] = useState([]);
   const [selectedOfficeId, setSelectedOfficeIdState] = useState(readStoredOfficeId);
   const isSuperAdmin = Boolean(isAuthenticated && (user?.role === 'super_admin' || user?.is_superuser));
   const canSwitchOffice = isSuperAdmin;
+  const routeNeedsOfficeSelector = OFFICE_SELECTOR_PATHS.has(normalizePath(location.pathname));
   const ownOfficeId = user?.office_id ? String(user.office_id) : 'all';
   const assignedOfficeName = user?.office_name || (user?.office_code ? `Campus (${user.office_code})` : 'Assigned Campus');
   const assignedOfficeCode = user?.office_code || null;
@@ -50,29 +63,32 @@ export const OfficeProvider = ({ children }) => {
     }
   }, []);
 
-  const refreshOffices = useCallback(async () => {
+  const refreshOffices = useCallback(async ({ signal } = {}) => {
+    if (!isAuthenticated || !isSuperAdmin || !routeNeedsOfficeSelector) return [];
     try {
-      const response = await api.get('/admin/offices/', { params: { active: true } });
+      const response = await api.get('/admin/offices/', { params: { active: true }, signal });
       const payload = response.data?.results || response.data || [];
       setOffices(payload);
       return payload;
     } catch (error) {
+      if (error.name === 'CanceledError' || error.name === 'AbortError') return [];
       toast.error(error.response?.data?.detail || 'Could not load office locations.');
       throw error;
     }
-  }, []);
+  }, [isAuthenticated, isSuperAdmin, routeNeedsOfficeSelector]);
 
   useEffect(() => {
-    if (loading) return;
-    if (isSuperAdmin) {
+    if (loading) return undefined;
+    if (isAuthenticated && isSuperAdmin && routeNeedsOfficeSelector) {
       try {
         sessionStorage.removeItem(OFFICE_STORAGE_KEY);
       } catch {}
       setSelectedOfficeIdState('all');
-      refreshOffices().catch((error) => {
+      const controller = new AbortController();
+      refreshOffices({ signal: controller.signal }).catch((error) => {
         console.error('Office locations could not be refreshed.', error);
       });
-      return;
+      return () => controller.abort();
     }
 
     setSelectedOfficeIdState(ownOfficeId);
@@ -80,7 +96,8 @@ export const OfficeProvider = ({ children }) => {
     try {
       sessionStorage.removeItem(OFFICE_STORAGE_KEY);
     } catch {}
-  }, [isSuperAdmin, loading, refreshOffices, ownOfficeId]);
+    return undefined;
+  }, [isAuthenticated, isSuperAdmin, loading, refreshOffices, ownOfficeId, routeNeedsOfficeSelector]);
 
   useEffect(() => {
     if (selectedOfficeId === 'all' || offices.length === 0) return;

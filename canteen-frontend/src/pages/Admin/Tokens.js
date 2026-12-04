@@ -5,7 +5,6 @@ import { api } from '../../utils/api';
 import { useAuth } from '../../context/AuthContext';
 import { useOffice } from '../../context/OfficeContext';
 import { downloadAuthenticatedExport } from '../../utils/exportFile';
-import { broadcastTokenEvent, subscribeToBatchUpdates } from '../../utils/orderSync';
 
 const fieldClass = 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900';
 const labelClass = 'mb-1.5 block text-xs font-medium text-slate-600';
@@ -104,9 +103,10 @@ export default function AdminTokens() {
     entities.find((entity) => String(entity.id) === String(id))?.name || 'All entities'
   ), [entities]);
 
-  const loadPlan = useCallback(async () => {
+  const loadPlan = useCallback(async (signal) => {
     if (!rules.length) {
       setPlan(emptyPlan);
+      setPlanLoading(false);
       return;
     }
     setPlanLoading(true);
@@ -120,54 +120,66 @@ export default function AdminTokens() {
           diner_type: rule.diner_type || '',
           tokens_per_user: Number(rule.tokens_per_user),
         })),
-      });
+      }, { signal });
       setPlan(response.data);
-    } catch {
+    } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
       setPlan(emptyPlan);
+      toast.error(errorMessage(error));
     } finally {
-      setPlanLoading(false);
+      if (!signal?.aborted) setPlanLoading(false);
     }
   }, [effectiveOfficeId, rules]);
 
-  const loadBatches = useCallback(async () => {
+  const loadBatches = useCallback(async (signal) => {
     setBatchesLoading(true);
     try {
       const response = await api.get('/admin/tokens/batches/', {
         params: { office_id: effectiveOfficeId },
+        signal,
       });
       setBatches({
         scheduled_batches: response.data?.scheduled_batches || [],
         past_batches: response.data?.past_batches || [],
       });
-    } catch {
+    } catch (error) {
+      if (signal?.aborted || error.code === 'ERR_CANCELED') return;
       setBatches({ scheduled_batches: [], past_batches: [] });
+      toast.error(errorMessage(error));
     } finally {
-      setBatchesLoading(false);
+      if (!signal?.aborted) setBatchesLoading(false);
     }
   }, [effectiveOfficeId]);
 
   useEffect(() => {
-    const timer = setTimeout(loadPlan, 200);
-    return () => clearTimeout(timer);
+    const controller = new AbortController();
+    const timer = setTimeout(() => loadPlan(controller.signal), 200);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [loadPlan]);
 
   useEffect(() => {
-    loadBatches();
+    const controller = new AbortController();
+    loadBatches(controller.signal);
+    return () => controller.abort();
   }, [loadBatches]);
 
   useEffect(() => {
-    let active = true;
-    api.get('/admin/entities/', { params: { office: effectiveOfficeId, active: true } })
+    const controller = new AbortController();
+    api.get('/admin/entities/', { params: { office: effectiveOfficeId, active: true }, signal: controller.signal })
       .then((response) => {
-        if (active) setEntities(Array.isArray(response.data) ? response.data : response.data?.results || []);
+        if (!controller.signal.aborted) setEntities(Array.isArray(response.data) ? response.data : response.data?.results || []);
       })
-      .catch(() => {
-        if (active) setEntities([]);
+      .catch((error) => {
+        if (!controller.signal.aborted && error.code !== 'ERR_CANCELED') {
+          setEntities([]);
+          toast.error(errorMessage(error));
+        }
       });
-    return () => { active = false; };
+    return () => controller.abort();
   }, [effectiveOfficeId]);
-
-  useEffect(() => subscribeToBatchUpdates(loadBatches), [loadBatches]);
 
   const resetBuilder = () => {
     setRuleDraft(makeEmptyRule());
@@ -274,10 +286,6 @@ export default function AdminTokens() {
     setSaving(true);
     try {
       const response = await api.post(`/admin/tokens/batch/${batch.id}/execute-now/`, {});
-      broadcastTokenEvent('wallet_updated', {
-        users_impacted: response.data.users_impacted,
-        tokens_allocated: response.data.tokens_allocated,
-      });
       toast.success(`${response.data.users_impacted} diners credited with ${formatNumber(response.data.tokens_allocated)} tokens.`);
       await loadBatches();
     } catch (error) {

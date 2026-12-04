@@ -3,7 +3,6 @@ import { Coins, Loader2, ArrowUpRight, CheckCircle2 } from 'lucide-react';
 import { adminAPI } from '../../utils/api';
 import Modal from '../Modal';
 import { toast } from 'react-toastify';
-import { broadcastTokenEvent } from '../../utils/orderSync';
 
 export default function TopUpModal({ isOpen, onClose, user, onSuccess }) {
   const [amount, setAmount] = useState(50);
@@ -44,13 +43,6 @@ export default function TopUpModal({ isOpen, onClose, user, onSuccess }) {
       const res = await request;
 
       const finalBalance = res.data?.balance_after ?? newBalance;
-      broadcastTokenEvent('wallet_updated', {
-        user_id: user.id,
-        monthly_tokens: finalBalance,
-        tokens: finalBalance,
-        credited_tokens: numAmount,
-      });
-
       toast.success(res.data?.message || `Successfully added ${numAmount} tokens to ${user.username}!`);
       if (onSuccess) {
         onSuccess(res.data, user.id, finalBalance);

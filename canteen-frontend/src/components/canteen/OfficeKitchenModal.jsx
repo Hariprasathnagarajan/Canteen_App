@@ -31,29 +31,38 @@ export default function OfficeManagementModal({ isOpen, onClose, onOfficeUpdated
     code: '',
   });
 
-  const loadOffices = useCallback(async () => {
+  const loadOffices = useCallback(async (signal) => {
+    if (!isSuperAdmin) {
+      setOffices([]);
+      setLoading(false);
+      return;
+    }
     try {
       setLoading(true);
-      const res = await adminAPI.getOffices();
+      const res = await adminAPI.getOffices({}, { signal });
       const list = Array.isArray(res.data?.results) ? res.data.results : (Array.isArray(res.data) ? res.data : []);
-      setOffices(isSuperAdmin ? list : list.filter((office) => String(office.id) === String(ownOfficeId)));
+      if (!signal?.aborted) setOffices(list);
     } catch (err) {
+      if (signal?.aborted || err.code === 'ERR_CANCELED') return;
       if (err?.response?.status === 403) {
         toast.error('You do not have permission to manage office locations.');
         return;
       }
       toast.error('Could not load offices list.');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [isSuperAdmin, ownOfficeId]);
 
   useEffect(() => {
     if (isOpen) {
-      loadOffices();
+      const controller = new AbortController();
+      loadOffices(controller.signal);
       setShowAddForm(false);
       setEditingOffice(null);
+      return () => controller.abort();
     }
+    return undefined;
   }, [isOpen, loadOffices]);
 
   const resetForm = () => {

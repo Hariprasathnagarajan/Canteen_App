@@ -5,8 +5,11 @@ import Modal from '../../components/Modal';
 import SectionHeading from '../../components/canteen/SectionHeading';
 import EmptyState from '../../components/canteen/EmptyState';
 import { toast } from 'react-toastify';
+import { useAuth } from '../../context/AuthContext';
 
 export default function Entities() {
+  const { user } = useAuth();
+  const isSuperAdmin = user?.role === 'super_admin' || user?.is_superuser;
   const [entities, setEntities] = useState([]);
   const [offices, setOffices] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -23,29 +26,33 @@ export default function Entities() {
   const [submitting, setSubmitting] = useState(false);
   const [togglingId, setTogglingId] = useState(null);
 
-  const fetchData = useCallback(async () => {
+  const fetchData = useCallback(async (signal) => {
     try {
       setLoading(true);
-      const [entRes, offRes] = await Promise.all([
-        adminAPI.getEntities({ active: true }),
-        adminAPI.getOffices({ active: true }),
-      ]);
+      const requests = [adminAPI.getEntities({ active: true }, { signal })];
+      if (isSuperAdmin) requests.push(adminAPI.getOffices({ active: true }, { signal }));
+      const [entRes, offRes] = await Promise.all(requests);
 
       const entList = Array.isArray(entRes.data?.results) ? entRes.data.results : (Array.isArray(entRes.data) ? entRes.data : []);
-      const offList = Array.isArray(offRes.data?.results) ? offRes.data.results : (Array.isArray(offRes.data) ? offRes.data : []);
+      const offList = offRes
+        ? (Array.isArray(offRes.data?.results) ? offRes.data.results : (Array.isArray(offRes.data) ? offRes.data : []))
+        : [];
 
       setEntities(entList);
       setOffices(offList);
     } catch (err) {
+      if (signal?.aborted || err.code === 'ERR_CANCELED') return;
       console.error('Failed to load entity registry data:', err);
       toast.error('Could not load company entities.');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
-  }, []);
+  }, [isSuperAdmin]);
 
   useEffect(() => {
-    fetchData();
+    const controller = new AbortController();
+    fetchData(controller.signal);
+    return () => controller.abort();
   }, [fetchData]);
 
   const handleOpenAdd = () => {
